@@ -1,0 +1,11 @@
+# Inflation and price summaries
+
+The reference is the published L522 observation of **140.8 for March 2026**, pinned to the loaded **18 November 2026 release**. Join a sale's month to that release using the composite file and month key. Both the reference and sale indices come from the same series and release. [ONS L522 index](https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/l522/mm23) · [Capstone data guidance](../guidance_docs/data-sources.md)
+
+The transaction-level view computes `nominal price × reference index ÷ sale-month index` with PostgreSQL NUMERIC. Missing or nonpositive index values return null for the real price and remain visible in the quality view. For the first row of the selected 2025 file, **£635,000 × 140.8 ÷ 138.0 = £647,884.06** when displayed to pennies.
+
+The mean adds values and divides by the number present. The median finds the middle value or averages the two middle values. Each summary calculates both from the eligible transactions in that group. The real summary rounds each adjusted sale to the nearest penny before aggregating. The real median uses whole pennies as the ordered input to `PERCENTILE_CONT(0.5)`, then converts back to pounds. Whole pounds or pennies and their half-unit midpoints are exactly representable in the operator's double-precision range at the observed price magnitudes. A median can fall on a half penny. The mean uses decimal inputs and is displayed to two decimal places. `real_price_count` gives the count contributing to real-price summaries. [PostgreSQL aggregate functions](https://www.postgresql.org/docs/current/functions-aggregate.html)
+
+Growth is the percentage change between two medians, `100 × (later − earlier) ÷ earlier`, rounded to four decimal places. `NULLIF` guards a zero denominator. Year-on-year growth requires consecutive complete years. Long-term growth compares two selected complete endpoints and is cumulative. National or regional medians are computed from those populations directly. Averaging subgroup medians would weight their transaction distributions incorrectly.
+
+Regional rankings use the displayed four-decimal real growth rate. Two groups at the same displayed rate receive the same rank.

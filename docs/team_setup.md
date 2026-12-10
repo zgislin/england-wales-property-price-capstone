@@ -1,0 +1,63 @@
+# Reproduce the capstone on a teammate's computer
+
+A clean clone contains Python, SQL and configuration templates. The full dashboard also requires the PostgreSQL objects and the pinned evidence package. Use Python 3.12 for parity with the audited environment. PostgreSQL 19.0 was verified locally. The connector checks for version 15 or later, and a full restore or replay on other versions requires validation.
+
+### Windows PowerShell
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+The existing project runtime may use `.\.venv\tools\python.exe`. Use whichever interpreter belongs to your project environment. If activation is restricted, use the full executable path. If pytest cannot access its default temporary directory, use the unique temp-directory command in the [test guide](dashboard_testing.md).
+
+### macOS or Linux
+
+```sh
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
+
+These commands follow the standard virtual environment layout. End-to-end tests ran on Windows. Use a locally installed PostgreSQL instance and install the matching client tools if you will perform an approved restore.
+
+## Choose the sample or full path
+
+1. Open the project repository. Use an existing Python environment or create one as described in the README. Run `python -m pip install -r requirements.txt`.
+2. Set up the dedicated local PostgreSQL database `property_capstone_dev` and its approved analytical release. Follow the [database design](database_design.md), [historical ingestion](historical_ingestion.md) and [analytical layer](analytical_layer.md) guides and coordinate snapshot selection with the team.
+3. Copy `.env.example` to `.env` when creating the configuration for the first time. Set `PGHOST=localhost`, `PGPORT=5432`, `PGDATABASE=property_capstone_dev` and `PGUSER` for your local database. Enter your password after `PGPASSWORD=` in the local editor. Keep it out of chat, screenshots and terminal commands. An environment variable takes precedence over `.env`. The password file and large data files are Git-ignored.
+4. Use the approved compact analytical outputs and their corresponding evidence, or regenerate them under the same release. Follow the [release and refresh instructions](dashboard_architecture.md#release-and-refresh), then start the app with `python -m streamlit run dashboard.py --server.address 127.0.0.1`.
+5. Open `http://127.0.0.1:8501`. Press **Ctrl+C** in the Streamlit terminal when finished.
+
+For **Find a home**, run `python -m src.property_sales` once per database using the project administrator configuration. This installs a full-postcode lookup callable by the dashboard reader.
+
+For full-postcode rankings and quarterly regional sales counts on the **Housing market map**, run `python -m src.market_map` once per database using the same administrator configuration.
+
+**Compact development.** In a fresh dedicated local database, run `python -m src.database --setup`, then `python -m src.load` with the approved 2025 CSV, CPIH CSV, ONSPD ZIP and matching acquisition manifest. This supports sample ingestion and database checks. Dashboard release validation expects the complete 1995–2025 data and supporting evidence. A sample database cannot serve those full-release KPIs.
+
+**Full verified release.** Use an approved restore plus the compact evidence package, or replay the pinned original files. A restore-based presenter needs `data/raw/manifest.json`, `data/historical/selection.json`, `data/historical/profile.json`, `data/historical/analytics_audit.json`, and the following files in `data/historical/business_analysis/`: `national.json`, `region.json`, `country_type.json`, `postcode.json`, `quality.json`, `country_type_growth.json`, `check_national.json` and `check_median.json`. Recreate the local release registration with `python -m src.dashboard_data --publish-existing`. Full replay also needs the original raw bytes for all selected files. Live tests additionally need the approved local target and available release.
+
+For a fresh full replay, start with the compact path above, then follow the sequence below. This sequence writes to a dedicated new database and should be scheduled by the release owner. Avoid retrieving current publisher files to substitute for a pinned version, because several sources can revise in place.
+
+```sh
+python -m src.historical profile
+python -m src.load_history --all
+python -m src.history_audit
+python -m src.analytics
+python -m src.analytics --cache-national
+python -m src.analytics_audit
+python -m src.analysis national quality postcode check_national check_median region country_type
+python -m src.analysis country_type_growth
+python -m src.business_validation
+python -m src.dashboard_data --publish-existing
+python -m src.postcode_analysis --refresh
+python -m streamlit run dashboard.py --server.address 127.0.0.1
+```
+
+Provision PostgreSQL disk headroom as described in the [deployment plan](team_deployment_plan.md). Ingestion and full scans take time. In the full release, confirm **31,258,759 source transactions**, **62 national cache rows** and the **1995–2025** range. Onboarding is complete when a second teammate repeats the smoke test from a clean checkout and records the outcome.
+
+The same setup works for each teammate without edits to application code. For local least privilege, a database administrator can create a dashboard login allowed to connect and read the national cache, approved snapshot, source registry, reference release and inflation dimension. It needs access to the containing schemas and the existing growth function, and needs no write privileges. The application also starts its own transactions in read-only mode.
+
+A future shared database needs an approved change to the existing local-only connection guard. Use an allowlisted host, TLS with certificate verification, a dedicated read-only role and the team's secret store. Coordinate a single approved aggregate release across machines. Keep the local database port private.
