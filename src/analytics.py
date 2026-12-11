@@ -183,7 +183,8 @@ def cache_national(connection):
                PG_TOTAL_RELATION_SIZE('analytics.mv_annual_national')
         FROM analytics.mv_annual_national
     """).fetchone()
-    if complete_rows != 31_258_759:
+    profile = json.loads((OUTPUT / "profile.json").read_text(encoding="utf-8"))
+    if complete_rows != profile["total_rows"]:
         raise ValueError("The complete national cache count differs from the approved source profile")
     plan, = connection.execute("""
         EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)

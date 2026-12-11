@@ -1,12 +1,16 @@
 """Run the read-only DBeaver history checks and save results with timings."""
 
+import csv
 import json
 from decimal import Decimal
 from time import perf_counter
+from zipfile import ZipFile
 
+from .clean import POSTCODE_FIELDS, monthly_cpih
 from .config import CPIH, POSTCODES, RAW_DIR
 from .database import ROOT, connect, verify_target
-from .historical import OUTPUT, read_manifest, write_json
+from .historical import OUTPUT, read_manifest, verified_file, write_json
+from .profile import postcode_rows
 
 LABELS = (
     "coverage", "years", "annual_median", "postcode_status", "lookup_joins", "categories",
@@ -16,7 +20,19 @@ LABELS = (
 )
 
 
-def audit_differences(report, evidence, manifest):
+def reference_counts(manifest):
+    """Count the pinned raw reference rows independently of the loaded dimensions."""
+    with verified_file(CPIH, manifest).open(encoding="utf-8-sig", newline="") as stream:
+        monthly, _ = monthly_cpih(csv.reader(stream, strict=True))
+    with ZipFile(verified_file(POSTCODES, manifest)) as archive, postcode_rows(archive) as stream:
+        rows = csv.reader(stream, strict=True)
+        if next(rows) != POSTCODE_FIELDS:
+            raise ValueError("Unexpected national postcode CSV header")
+        postcodes = sum(1 for _ in rows)
+    return {"postcode_rows": postcodes, "cpih_rows": len(monthly), "property_types": 5}
+
+
+def audit_differences(report, evidence, manifest, lookups):
     """Compare independent database queries to the original profile and selection."""
     def rows(label):
         """Read the result rows of one audit query."""
@@ -55,8 +71,7 @@ def audit_differences(report, evidence, manifest):
             (row["dataset"], row["source_key"], row["sha256"]) for row in rows("snapshot_registry")
         } == snapshots,
         "lookup_tables": rows("lookup_tables")[0] == {
-            "staged_property_rows": total, "postcode_rows": 2_726_477,
-            "cpih_rows": 466, "property_types": 5,
+            "staged_property_rows": total, **lookups,
         },
     }
     return [name for name, passed in checks.items() if not passed]
@@ -84,7 +99,8 @@ def main():
             }
             print(f"{name}: {len(rows)} rows in {report[name]['seconds']:.2f}s", flush=True)
     evidence = json.loads((OUTPUT / "profile.json").read_text(encoding="utf-8"))
-    report["differences"] = audit_differences(report, evidence, read_manifest(RAW_DIR))
+    manifest = read_manifest(RAW_DIR)
+    report["differences"] = audit_differences(report, evidence, manifest, reference_counts(manifest))
     write_json(OUTPUT / "ingestion" / "audit.json", report)
     if report["differences"]:
         raise ValueError(f"Independent database audit disagrees with source: {report['differences']}")

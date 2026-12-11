@@ -1,5 +1,6 @@
 """Test independent business growth arithmetic and read-only SQL compatibility."""
 
+import json
 import os
 from decimal import Decimal
 
@@ -9,6 +10,7 @@ from psycopg.types.json import Jsonb
 from src.analysis import REPORTS, execute_report
 from src.business_validation import growth
 from src.database import ROOT, connect, verify_target
+from src.historical import OUTPUT
 
 
 @pytest.mark.parametrize(("current", "previous", "expected"), [
@@ -30,4 +32,8 @@ def test_live_business_queries_plan_and_national_counts_reconcile():
             assert connection.execute("EXPLAIN " + sql, params).fetchone()
         rows = execute_report(connection, "national")["rows"]
         assert len(rows) == 62
-        assert sum(row["transaction_count"] for row in rows if row["population"] == "ALL") == 31_258_759
+        assert {(row["sale_year"], row["population"]) for row in rows} == {
+            (year, population) for year in range(1995, 2026) for population in ("A", "ALL")
+        }
+        profile = json.loads((OUTPUT / "profile.json").read_text(encoding="utf-8"))
+        assert sum(row["transaction_count"] for row in rows if row["population"] == "ALL") == profile["total_rows"]

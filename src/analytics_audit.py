@@ -1,11 +1,14 @@
 """Measure ordinary analytical queries and verify the real reporting population."""
 
+import csv
 import json
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from time import perf_counter
 
+from .config import CPIH, PROPERTY_2025, RAW_DIR
 from .database import connect, verify_target
-from .historical import OUTPUT, write_json
+from .historical import OUTPUT, read_manifest, verified_file, write_json
+from .profile import profile_cpih
 
 QUERIES = {
     "coverage": """
@@ -53,6 +56,42 @@ def measure(connection, query):
     return {"seconds": round(perf_counter() - started, 2), "rows": rows}
 
 
+def audit_differences(report, profile, monthly, example):
+    """Compare SQL results to the independently profiled files of this release."""
+    years = profile["years"]
+    total = profile["total_rows"]
+    counts = [year["counts"] for year in years.values()]
+    missing = sum(count.get("missing_postcode", 0) for count in counts)
+    unmatched = sum(count.get("unmatched_postcode", 0) for count in counts)
+    reference, = monthly["2026-03"]
+    price = Decimal(example[1])
+    sale_cpih, = monthly[example[2][:7]]
+    real_price = (price * reference / sale_cpih).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    expected_coverage = (
+        "COMPLETE", total, sum(count.get("matched_inflation", 0) for count in counts), 1,
+        reference, sum(year["categories"].get("B", 0) for year in years.values()),
+        missing, unmatched, missing + unmatched,
+    )
+    latest = years["2025"]
+    annual = {row[0]: row for row in report["national_2025"]["rows"]}
+    checks = {
+        "complete_coverage": [row for row in report["coverage"]["rows"] if row[0] == "COMPLETE"]
+        == [expected_coverage],
+        "selected_files_years": tuple(report["selected_complete_files_years"])
+        == (len(profile["snapshots"]), len(years)),
+        "worked_example": report["worked_example"]["rows"]
+        == [(price, sale_cpih, reference, real_price)],
+        "national_all_years": report["national_all_years"]["rows"]
+        == [(total, len(years), min(map(int, years)), max(map(int, years)), len(years))],
+        "national_2025": set(annual) == {"A", "ALL"}
+        and annual["A"][1] == latest["categories"].get("A", 0)
+        and annual["ALL"][1:3] == (latest["counts"]["rows"], Decimal(str(latest["median_price"]))),
+        "region_2025": report["region_2025"]["rows"][0][0] == latest["categories"].get("A", 0),
+        "sector_2025": report["sector_2025"]["rows"][0][0] == latest["categories"].get("A", 0),
+    }
+    return [name for name, passed in checks.items() if not passed]
+
+
 def main():
     """Use read-only PostgreSQL queries for evidence and real execution plans."""
     report = {}
@@ -73,18 +112,19 @@ def main():
             FROM analytics.vw_approved_property_sources WHERE year_status = 'COMPLETE'
         """).fetchone()
         report["selected_complete_files_years"] = selected
+    profile = json.loads((OUTPUT / "profile.json").read_text(encoding="utf-8"))
+    manifest = read_manifest(RAW_DIR)
+    _, monthly = profile_cpih(verified_file(CPIH, manifest))
+    if profile["snapshots"][PROPERTY_2025.path] != manifest[PROPERTY_2025.path]["sha256"]:
+        raise ValueError("The analytical audit source differs from the independent historical profile")
+    with verified_file(PROPERTY_2025, manifest).open(encoding="utf-8-sig", newline="") as stream:
+        example = next(csv.reader(stream, strict=True))
+    report["differences"] = audit_differences(report, profile, monthly, example)
     destination = OUTPUT / "analytics_audit.json"
     write_json(destination, json.loads(json.dumps(report, default=str)))
-    complete = [row for row in report["coverage"]["rows"] if row[0] == "COMPLETE"]
-    expected = ("COMPLETE", 31_258_759, 31_258_759, 1, Decimal("140.8"),
-                1_798_134, 50_246, 1_377, 51_623)
-    if (complete != [expected] or selected != (37, 31)
-            or report["worked_example"]["rows"] != [(635000, Decimal("138.0"),
-                                                     Decimal("140.8"), Decimal("647884.06"))]
-            or report["national_all_years"]["rows"] != [(31_258_759, 31, 1995, 2025, 31)]
-            or report["national_2025"]["rows"][1][1:3] != (1_004_363, Decimal("285000"))
-            or any(report[label]["rows"][0][0] != 831_521 for label in ("region_2025", "sector_2025"))):
-        raise ValueError(f"Analytical results failed reconciliation; evidence retained at {destination}")
+    if report["differences"]:
+        raise ValueError(f"Analytical results failed reconciliation: {report['differences']}; "
+                         f"evidence retained at {destination}")
 
 
 if __name__ == "__main__":

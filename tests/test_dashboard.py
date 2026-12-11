@@ -2,15 +2,18 @@
 
 from decimal import Decimal
 from pathlib import Path
+import csv
 import json
 import os
 from time import perf_counter
+from unittest.mock import MagicMock
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
 from src import dashboard_data as data
 from src import postcode_analysis as postcode
+from src.config import PROPERTY_2025, RAW_DIR
 from src.dashboard_charts import annual_rows, compare, pounds, price_points, trend
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,24 +102,197 @@ def test_database_failure_is_actionable_and_does_not_expose_error(monkeypatch):
     assert "private failure detail" not in str(error.value)
 
 
-def test_release_checks_local_contents_and_live_signature(tmp_path, monkeypatch):
-    report = tmp_path / "report.json"
-    release = tmp_path / "release.json"
+def test_database_configuration_error_keeps_safe_setup_instruction(monkeypatch):
+    def fail():
+        raise data.ConfigurationError("Set DASHBOARD_PGPASSWORD in the local .env.dashboard file.")
+
+    monkeypatch.setattr(data, "connect_dashboard", fail)
+    with pytest.raises(data.DashboardDataError, match="Set DASHBOARD_PGPASSWORD"):
+        data.read_live()
+
+
+@pytest.mark.parametrize("failure", [
+    data.psycopg.errors.UndefinedTable, data.psycopg.errors.UndefinedFunction,
+    data.psycopg.errors.InvalidSchemaName,
+])
+def test_missing_analytical_objects_explain_restore_without_sql_details(monkeypatch, failure):
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.execute.side_effect = failure("private SQL object details")
+    monkeypatch.setattr(data, "connect_dashboard", lambda: connection)
+    with pytest.raises(data.DashboardDataError, match="missing its analytical release") as error:
+        data.read_live()
+    assert "Restore the matching team database backup" in str(error.value)
+    assert "private SQL object details" not in str(error.value)
+
+
+def test_live_release_reads_start_a_read_only_transaction(monkeypatch):
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.execute.return_value.fetchall.return_value = [(2025, 0, "source", "hash")]
+    connection.execute.return_value.fetchone.return_value = ("reference",)
+    monkeypatch.setattr(data, "connect_dashboard", lambda: connection)
+    monkeypatch.setattr(data, "verify_target", lambda connection: None)
+    monkeypatch.setattr(data, "execute_report", lambda connection, name: {"rows": [annual(2025, "100", 42)]})
+    assert data.read_live()["national"][0]["transaction_count"] == 42
+    statements = [call.args[0].strip() for call in connection.execute.call_args_list]
+    assert statements[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    assert all(statement.startswith(("SELECT ", "SET ")) for statement in statements)
+
+
+@pytest.fixture
+def runtime_release(tmp_path, monkeypatch):
+    report = tmp_path / "data/historical/business_analysis/national.json"
+    release = report.with_name("dashboard_release.json")
+    report.parent.mkdir(parents=True)
     live = {"national": [annual(2025, "100", 42)]}
-    report.write_bytes(b'{"rows": [1]}')
-    release.write_text(json.dumps({
-        "signature": data.live_signature(live), "files": {"report": data.digest(report.read_bytes())},
-    }))
+    report.write_text(json.dumps({"rows": live["national"]}))
+    metadata = {
+        "signature": data.live_signature(live), "files": {"national": data.digest(report.read_bytes())},
+        "published_at": "2026-12-10T15:00:00+00:00",
+        "computed_at": {"national": "2026-12-10T14:00:00+00:00"},
+    }
+    release.write_text(json.dumps(metadata))
+    monkeypatch.setattr(data, "ROOT", tmp_path)
     monkeypatch.setattr(data, "RELEASE", release)
-    monkeypatch.setattr(data, "evidence_paths", lambda: {"report": report})
+    monkeypatch.setattr(data, "evidence_paths", lambda: {"national": report})
     monkeypatch.setattr(data, "read_live", lambda: live)
-    assert data.load_release()[2] == {"report": {"rows": [1]}}
-    report.write_bytes(b'{"rows": [2]}')
+    return report, release, live, metadata
+
+
+def test_release_checks_local_contents_and_live_signature(runtime_release):
+    report, _, live, _ = runtime_release
+    assert data.load_release()[2] == {"national": {"rows": live["national"]}}
+    report.write_bytes(b'{"rows": []}')
     with pytest.raises(data.DashboardDataError, match="exports changed"):
         data.load_release()
     live["national"][0]["transaction_count"] += 1
     with pytest.raises(data.DashboardDataError, match="cache changed"):
         data.load_release()
+
+
+def test_missing_package_lists_relative_files_and_recovery(runtime_release):
+    report, release, _, _ = runtime_release
+    report.unlink()
+    release.unlink()
+    with pytest.raises(data.DashboardDataError, match="Missing dashboard files") as error:
+        data.load_release()
+    message = str(error.value)
+    assert "data/historical/business_analysis/national.json" in message
+    assert "data/historical/business_analysis/dashboard_release.json" in message
+    assert "matching database and pinned evidence package" in message
+    assert "--publish-existing" not in message
+    assert str(report.parent.parent.parent.parent) not in message
+
+
+def test_missing_registration_explains_explicit_publish(runtime_release):
+    _, release, _, _ = runtime_release
+    release.unlink()
+    with pytest.raises(data.DashboardDataError, match="registration is missing") as error:
+        data.load_release()
+    assert "python -m src.dashboard_data --publish-existing" in str(error.value)
+
+
+def test_unreadable_evidence_is_a_setup_error(runtime_release):
+    report, _, _, _ = runtime_release
+    report.unlink()
+    report.mkdir()
+    with pytest.raises(data.DashboardDataError, match="Unreadable dashboard files") as error:
+        data.load_release()
+    assert "data/historical/business_analysis/national.json" in str(error.value)
+
+
+@pytest.mark.parametrize("metadata", [
+    None, [], {}, {"files": []},
+    {"signature": "bad", "files": {"national": "0" * 64},
+     "computed_at": {"national": "2026-12-10T14:00:00+00:00"},
+     "published_at": "2026-12-10T15:00:00+00:00"},
+])
+def test_malformed_registration_is_a_setup_error(runtime_release, metadata):
+    _, release, _, _ = runtime_release
+    release.write_text(json.dumps(metadata))
+    with pytest.raises(data.DashboardDataError, match="registration is malformed"):
+        data.load_release()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("files", []), ("files", {}), ("computed_at", []), ("computed_at", {}),
+    ("computed_at", {"national": None}), ("published_at", "invalid"),
+])
+def test_invalid_registration_fields_are_rejected(runtime_release, field, value):
+    _, release, _, metadata = runtime_release
+    metadata[field] = value
+    release.write_text(json.dumps(metadata))
+    with pytest.raises(data.DashboardDataError, match="registration is malformed"):
+        data.load_release()
+
+
+def test_invalid_registration_json_is_a_setup_error(runtime_release):
+    _, release, _, _ = runtime_release
+    release.write_bytes(b"{")
+    with pytest.raises(data.DashboardDataError, match="registration is malformed"):
+        data.load_release()
+
+
+@pytest.mark.parametrize("content", [b"{", b"null", b"[]", b'{"rows": {}}', b'{"rows": [1]}'])
+def test_malformed_evidence_is_a_setup_error(runtime_release, content):
+    report, release, _, metadata = runtime_release
+    report.write_bytes(content)
+    metadata["files"]["national"] = data.digest(content)
+    release.write_text(json.dumps(metadata))
+    with pytest.raises(data.DashboardDataError, match="evidence JSON is malformed") as error:
+        data.load_release()
+    assert "data/historical/business_analysis/national.json" in str(error.value)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("profile", {"years": [], "payloads": {}}),
+    ("profile", {"years": {}, "payloads": None}),
+    ("audit", {"coverage": None}),
+    ("audit", {"coverage": {"rows": [None]}}),
+])
+def test_malformed_profile_and_audit_are_setup_errors(name, value):
+    with pytest.raises(data.DashboardDataError, match="evidence JSON is malformed"):
+        data.decode_evidence({name: json.dumps(value).encode()})
+
+
+def test_check_reports_missing_package_and_database_configuration(runtime_release, monkeypatch, capsys):
+    report, release, _, _ = runtime_release
+    report.unlink()
+    release.unlink()
+
+    def unavailable():
+        raise data.DashboardDataError("Set DASHBOARD_PGPASSWORD in the local .env.dashboard file.")
+
+    monkeypatch.setattr(data, "read_live", unavailable)
+    assert data.main(["--check"]) == 1
+    output = capsys.readouterr().err
+    assert "national.json" in output
+    assert "dashboard_release.json" in output
+    assert "Set DASHBOARD_PGPASSWORD" in output
+
+
+def test_check_is_read_only_and_needs_no_original_inputs(runtime_release, monkeypatch, capsys):
+    report, release, _, _ = runtime_release
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (report, release)}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A setup check must not publish a release or read its original input plan")
+
+    monkeypatch.setattr(data, "publish_existing", forbidden)
+    monkeypatch.setattr(data, "write_json", forbidden)
+    monkeypatch.setattr(data, "selected_inputs", forbidden)
+    monkeypatch.setattr(data, "PLAN", report.parent / "absent-selection.json")
+    assert data.main(["--check"]) == 0
+    assert "check passed" in capsys.readouterr().out
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before} == before
+
+
+def test_check_and_publish_are_mutually_exclusive(capsys):
+    with pytest.raises(SystemExit) as error:
+        data.main(["--check", "--publish-existing"])
+    assert error.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 def test_cache_keys_on_file_contents():
@@ -185,3 +361,47 @@ def test_live_pages_and_filters():
             app.sidebar.text_input[0].set_value("ZZ99")
             run("Invalid postcode search")
             assert any("No observed" in item.value for item in app.warning)
+
+
+@pytest.mark.skipif(os.getenv("CAPSTONE_TEST_DASHBOARD") != "1",
+                    reason="requires the full dashboard release and original 2025 source CSV")
+def test_live_market_map_quarterly_sales_and_home_lookup():
+    """Exercise optional database functions and the address-selection view."""
+    with (RAW_DIR / PROPERTY_2025.path).open(encoding="utf-8-sig", newline="") as stream:
+        source_row = next(csv.reader(stream, strict=True))
+    source_postcode = source_row[3]
+    source_address = tuple(source_row[index].strip().upper() for index in (7, 8, 9))
+    assert source_postcode.strip()
+    app = AppTest.from_file(ROOT / "dashboard.py", default_timeout=90)
+
+    def widget(elements, label):
+        return next(element for element in elements if element.label == label)
+
+    def run():
+        app.run()
+        assert not app.exception and not app.error and not app.warning
+
+    run()
+    widget(app.sidebar.radio, "Analysis page").set_value("Housing market map")
+    run()
+    assert any(metric.label == "Most expensive full postcode" and metric.value != "Unavailable"
+               for metric in app.metric)
+    assert not any("To enable" in message.value for message in app.info)
+    widget(app.selectbox, "Sales period").set_value("Q1")
+    run()
+    assert any(metric.label == "Most sales" for metric in app.metric)
+    assert any("Q1 " in caption.value for caption in app.caption)
+
+    widget(app.sidebar.radio, "Analysis page").set_value("Postcode exploration")
+    run()
+    widget(app.sidebar.radio, "Reporting population").set_value("ALL")
+    widget(app.sidebar.radio, "Postcode view").set_value("Find a home")
+    run()
+    widget(app.sidebar.text_input, "Full postcode").set_value(source_postcode)
+    run()
+    address = widget(app.sidebar.selectbox, "House number or name")
+    assert address.format_func(source_address) in address.options
+    # AppTest.select_index uses display labels; this widget's values are address tuples.
+    address.set_value(source_address)
+    run()
+    assert any(metric.label == "Last recorded sale" for metric in app.metric)

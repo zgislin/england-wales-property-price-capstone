@@ -235,3 +235,6 @@ __marimo__/
 *.sql.zip
 *.part
 /backups/
+
+# Project-local database runtime
+/.local/

@@ -2,9 +2,13 @@
 
 from argparse import Namespace
 from contextlib import contextmanager
+import csv
+from datetime import date
+from decimal import Decimal
 import os
 from pathlib import Path
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 from psycopg.errors import CheckViolation
@@ -12,6 +16,51 @@ from psycopg.errors import CheckViolation
 from src import load_history as history
 from src.database import connect, verify_target
 from src.load import copy_rows
+from src.profile import POSTCODE_MEMBER, month_span
+
+
+@pytest.fixture
+def reference_inputs(tmp_path, monkeypatch):
+    """Use a later CPIH release and a small independent postcode snapshot."""
+    cpih = tmp_path / "cpih.csv"
+    labels = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+    periods = list(month_span(date(1995, 1, 1), date(2026, 4, 1)))
+    with cpih.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerows([("CDID", "L522"), ("Release date", "20-05-2026")])
+        writer.writerows((f"{period[:4]} {labels[int(period[-2:]) - 1]}", "140.8")
+                         for period in periods)
+    postcodes = tmp_path / "postcodes.zip"
+    with ZipFile(postcodes, "w") as archive:
+        archive.writestr(POSTCODE_MEMBER, ",".join(history.POSTCODE_FIELDS) + "\n"
+                         + (",".join(["test"] * len(history.POSTCODE_FIELDS)) + "\n") * 2)
+    paths = {history.CPIH.path: cpih, history.POSTCODES.path: postcodes}
+    verify = Mock(side_effect=lambda source, manifest: paths[source.path])
+    monkeypatch.setattr(history, "verified_file", verify)
+    manifest = {history.CPIH.path: {"sha256": "cpih"},
+                history.POSTCODES.path: {"sha256": "postcodes"}}
+    known = {("CPIH_L522", history.CPIH.path, "cpih"): 2,
+             ("ONSPD", history.POSTCODES.path, "postcodes"): 3}
+    return known, manifest, len(periods), verify
+
+
+def test_reference_counts_follow_verified_fresh_sources(reference_inputs):
+    known, manifest, monthly_count, verify = reference_inputs
+    connection = Mock()
+    connection.execute.return_value.fetchone.return_value = (2, monthly_count, Decimal("140.8"), 5)
+    assert history.reference_ids(connection, known, manifest) == (3, 2)
+    assert [call.args[0] for call in verify.call_args_list] == [history.CPIH, history.POSTCODES]
+    connection.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("mismatch", [(1, 376, "140.8", 5), (2, 375, "140.8", 5),
+                                      (2, 376, "140.9", 5), (2, 376, "140.8", 4)])
+def test_reference_counts_reject_missing_or_changed_dimension_rows(reference_inputs, mismatch):
+    known, manifest, _, _ = reference_inputs
+    connection = Mock()
+    connection.execute.return_value.fetchone.return_value = mismatch
+    with pytest.raises(ValueError, match="incomplete or inconsistent"):
+        history.reference_ids(connection, known, manifest)
 
 
 def test_requests_select_inclusive_approved_years():

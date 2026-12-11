@@ -8,14 +8,16 @@ from collections import Counter
 from pathlib import Path
 from shutil import disk_usage
 from time import perf_counter
+from zipfile import BadZipFile, ZipFile
 
 import psycopg
 
-from .clean import PROPERTY_FIELDS, property_values
+from .clean import POSTCODE_FIELDS, PROPERTY_FIELDS, monthly_cpih, property_values
 from .config import CPIH, POSTCODES, PROPERTY_2025
 from .database import ROOT, ConfigurationError, connect, verify_catalog, verify_target
 from .historical import END_YEAR, OUTPUT, PLAN, START_YEAR, selected_inputs, verified_file, write_json
 from .load import source_rows, stage
+from .profile import postcode_rows
 
 LOG = logging.getLogger(__name__)
 RECEIPTS = OUTPUT / "ingestion"
@@ -62,6 +64,20 @@ def reference_ids(connection, known, manifest):
     """Verify and reuse the already loaded geography and CPIH snapshots."""
     geo = known["ONSPD", POSTCODES.path, manifest[POSTCODES.path]["sha256"]]
     cpih = known["CPIH_L522", CPIH.path, manifest[CPIH.path]["sha256"]]
+    monthly, _ = monthly_cpih(source_rows(verified_file(CPIH, manifest), ["label", "value"]))
+    # Called once before the year loop. Measure this checksum-pinned release rather
+    # than assuming the original team's number of postcodes or CPIH observations.
+    with ZipFile(verified_file(POSTCODES, manifest)) as archive, postcode_rows(archive) as stream:
+        rows = csv.reader(stream, strict=True)
+        if next(rows, None) != POSTCODE_FIELDS:
+            raise ValueError("Unexpected national postcode CSV header")
+        postcode_count = 0
+        for row in rows:
+            if len(row) != len(POSTCODE_FIELDS):
+                raise ValueError("Unexpected national postcode CSV record width")
+            postcode_count += 1
+    if not postcode_count:
+        raise ValueError("The pinned postcode source is empty")
     counts = connection.execute("""
         SELECT (SELECT COUNT(*) FROM core.dim_geography WHERE source_file_id = %s),
                (SELECT COUNT(*) FROM core.dim_inflation WHERE source_file_id = %s),
@@ -69,7 +85,7 @@ def reference_ids(connection, known, manifest):
                 WHERE source_file_id = %s AND month_start = DATE '2026-03-01'),
                (SELECT COUNT(*) FROM core.dim_property_type)
     """, (geo, cpih, cpih)).fetchone()
-    if counts[:2] != (2_726_477, 466) or str(counts[2]) != "140.8" or counts[3] != 5:
+    if counts[:2] != (postcode_count, len(monthly)) or str(counts[2]) != "140.8" or counts[3] != 5:
         raise ValueError("The pinned lookup snapshots are incomplete or inconsistent")
     return geo, cpih
 
@@ -255,7 +271,7 @@ def main():
             "before_bytes": before, "after_bytes": after,
             "elapsed_seconds": round(perf_counter() - started, 2), "years": results,
         })
-    except (ConfigurationError, ValueError, OSError, KeyError, csv.Error, psycopg.Error) as error:
+    except (ConfigurationError, ValueError, OSError, KeyError, csv.Error, BadZipFile, psycopg.Error) as error:
         message = error.diag.message_primary if isinstance(error, psycopg.Error) else str(error)
         LOG.error("Historical ingestion stopped: %s", message)
         return 1

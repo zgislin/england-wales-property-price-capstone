@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import sys
 from datetime import UTC, datetime
 
 import psycopg
@@ -11,7 +12,7 @@ import streamlit as st
 from .analysis import REPORT_DIR, execute_report
 from .business_validation import validate
 from .config import CPIH, POSTCODES
-from .database import ConfigurationError, connect_dashboard, verify_target
+from .database import ROOT, ConfigurationError, connect_dashboard, verify_target
 from .historical import OUTPUT, PLAN, selected_inputs, write_json
 
 REPORTS = ("national", "region", "country_type", "postcode", "quality",
@@ -56,7 +57,15 @@ def read_live():
                   ON (i.source_file_id, i.month_start) = (c.source_file_id, r.reference_month)
             """).fetchone()
             national = execute_report(connection, "national")["rows"]
-    except (ConfigurationError, psycopg.Error, OSError) as error:
+    except ConfigurationError as error:
+        raise DashboardDataError(f"Dashboard database configuration: {error}") from error
+    except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedFunction,
+            psycopg.errors.InvalidSchemaName) as error:
+        raise DashboardDataError(
+            "The local database is missing its analytical release. "
+            "Restore the matching team database backup. See docs/team_setup.md."
+        ) from error
+    except (psycopg.Error, OSError) as error:
         raise DashboardDataError("Could not read the local analytical database. Check PostgreSQL and the local configuration for dashboard_reader.") from error
     if not snapshots or not reference or not national:
         raise DashboardDataError("The database is missing its analytical release or national cache.")
@@ -117,37 +126,148 @@ def publish_existing():
 
 @st.cache_data(max_entries=4, show_spinner=False)
 def decode_evidence(contents):
-    """Reuse parsed evidence while the exact input bytes remain unchanged."""
-    return {name: json.loads(content) for name, content in contents.items()}
+    """Reuse parsed, structurally checked evidence while its bytes remain unchanged."""
+    evidence = {}
+    for name, content in contents.items():
+        try:
+            value = json.loads(content)
+            if not isinstance(value, dict):
+                raise ValueError("Expected a JSON object")
+            if name in REPORTS and (not isinstance(value["rows"], list)
+                                    or any(not isinstance(row, dict) for row in value["rows"])):
+                raise ValueError("Invalid report rows")
+            if name == "profile" and (not isinstance(value["years"], dict)
+                                      or not isinstance(value["payloads"]["cross_file_distinct_keys"], int)):
+                raise ValueError("Invalid profile evidence")
+            if name == "audit":
+                coverage = value["coverage"]["rows"]
+                if (not isinstance(coverage, list) or len(coverage) != 1
+                        or not isinstance(coverage[0], list) or len(coverage[0]) != 9):
+                    raise ValueError("Invalid coverage evidence")
+        except (ValueError, KeyError, TypeError) as error:
+            path = evidence_paths().get(name)
+            raise DashboardDataError(
+                f"The dashboard evidence JSON is malformed: {local_path(path) if path else name}. "
+                "Restore or regenerate the matching evidence package. See docs/team_setup.md."
+            ) from error
+        evidence[name] = value
+    return evidence
+
+
+def local_path(path):
+    """Describe a project file without exposing a machine-specific parent path."""
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.name
+
+
+def read_local_release():
+    """Read the registered runtime package without requiring original raw inputs."""
+    paths = evidence_paths()
+    payloads, missing, unreadable = {}, [], []
+    for name, path in {"release": RELEASE, **paths}.items():
+        try:
+            payloads[name] = path.read_bytes()
+        except FileNotFoundError:
+            missing.append(name)
+        except OSError:
+            unreadable.append(name)
+    locations = {"release": RELEASE, **paths}
+    problems = []
+    if missing == ["release"] and not unreadable:
+        problems.append(
+            f"The local dashboard release registration is missing: {local_path(RELEASE)}. "
+            "With the matching evidence and database in place, run "
+            "python -m src.dashboard_data --publish-existing, then repeat --check."
+        )
+    elif missing:
+        problems.append(
+            "Missing dashboard files: " + ", ".join(local_path(locations[name]) for name in missing)
+            + ". Restore the matching database and pinned evidence package from the release owner. "
+            "See docs/team_setup.md."
+        )
+    if unreadable:
+        problems.append(
+            "Unreadable dashboard files: " + ", ".join(local_path(locations[name]) for name in unreadable)
+            + ". Check file access or restore the matching evidence package. See docs/team_setup.md."
+        )
+    if problems:
+        raise DashboardDataError("\n".join(problems))
+    try:
+        release = json.loads(payloads.pop("release"))
+        hashes = release["files"]
+        timestamps = release["computed_at"]
+        if (not isinstance(release, dict) or not isinstance(hashes, dict)
+                or not isinstance(timestamps, dict) or set(hashes) != set(paths)
+                or set(timestamps) != set(paths)):
+            raise ValueError("Invalid registration fields")
+        for value in (release["signature"], *hashes.values()):
+            if not isinstance(value, str) or len(value) != 64 or any(
+                character not in "0123456789abcdef" for character in value
+            ):
+                raise ValueError("Invalid checksum")
+        for value in (release["published_at"], *timestamps.values()):
+            if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is None:
+                raise ValueError("Invalid release timestamp")
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise DashboardDataError(
+            f"The dashboard release registration is malformed: {local_path(RELEASE)}. "
+            "Restore the intended release or follow docs/dashboard_architecture.md to verify and register it again."
+        ) from error
+    return release, payloads, decode_evidence(payloads)
+
+
+def verify_release(live, release, contents, evidence):
+    """Reject a changed live release or any changed evidence bytes."""
+    if release["signature"] != live_signature(live):
+        raise DashboardDataError("The selected source release or national cache changed. Ask the team to verify and refresh the dashboard release.")
+    if release["files"] != {name: digest(content) for name, content in contents.items()}:
+        raise DashboardDataError("The analytical exports changed. Ask the team to verify and refresh the dashboard release.")
+    return live, release, evidence
 
 
 def load_release():
     """Check live and local identities on each interaction before displaying results."""
+    release, contents, evidence = read_local_release()
+    return verify_release(read_live(), release, contents, evidence)
+
+
+def check_release():
+    """Report independent local-file and database problems without changing either."""
+    problems = []
     try:
-        release = read_json(RELEASE)
+        release, contents, evidence = read_local_release()
+    except DashboardDataError as error:
+        problems.append(str(error))
+    try:
         live = read_live()
-        if release["signature"] != live_signature(live):
-            raise DashboardDataError("The selected source release or national cache changed. Ask the team to verify and refresh the dashboard release.")
-        contents = {name: path.read_bytes() for name, path in evidence_paths().items()}
-        if release["files"] != {name: digest(content) for name, content in contents.items()}:
-            raise DashboardDataError("The analytical exports changed. Ask the team to verify and refresh the dashboard release.")
-        return live, release, decode_evidence(contents)
-    except (OSError, ValueError, KeyError) as error:
-        raise DashboardDataError("The validated dashboard release is missing or unreadable. See the team setup guide.") from error
+    except DashboardDataError as error:
+        problems.append(str(error))
+    if problems:
+        raise DashboardDataError("\n".join(problems))
+    return verify_release(live, release, contents, evidence)
 
 
-def main():
-    """Verify and register locally reviewed analytical outputs."""
+def main(argv=None):
+    """Check the local dashboard setup or register reviewed analytical outputs."""
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("--publish-existing", action="store_true", required=True,
-                        help="Register exports that the team verified against the current historical inputs")
-    parser.parse_args()
+    operations = parser.add_mutually_exclusive_group(required=True)
+    operations.add_argument("--check", action="store_true", help="Check local files and the live release without writing")
+    operations.add_argument("--publish-existing", action="store_true",
+                            help="Register exports that the team verified against the current historical inputs")
+    args = parser.parse_args(argv)
     try:
-        publish_existing()
-    except (DashboardDataError, OSError, ValueError, KeyError) as error:
-        parser.exit(1, f"Dashboard release failed. {error}\n")
-    print("Verified and registered the dashboard release.")
+        if args.check:
+            check_release()
+        else:
+            publish_existing()
+    except (DashboardDataError, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Dashboard release {'check' if args.check else 'registration'} failed. {error}", file=sys.stderr)
+        return 1
+    print("Dashboard release check passed." if args.check else "Verified and registered the dashboard release.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
