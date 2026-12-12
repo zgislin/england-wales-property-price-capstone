@@ -4,7 +4,7 @@ The Mac setup uses PostgreSQL 19 from `/Applications/Postgres.app`, a project-lo
 
 PostgreSQL, the `property_capstone_dev` database and both logins are prepared on this Mac. The server listens only on `127.0.0.1:5432`. The current setup builds a fresh release from official downloads. The dashboard is ready only after ingestion, validation and the final release check succeed.
 
-Verified on 11 December 2026: the local release contains **31,258,759 sales** across 1995–2025 from 37 selected property files, 62 national summary rows and 653,820 annual postcode aggregate rows. All **99 tests passed with live checks enabled**, including the market map, quarterly sales, home lookup and restricted-login checks. The dashboard homepage and health endpoint returned HTTP 200.
+Verified on 12 December 2026: the local release contains **31,258,759 sales** across 1995–2025 from 37 selected property files, 62 national summary rows and 653,820 annual postcode aggregate rows. The four top-ten ranking tables cover **30,590,221 eligible residential sale records**. All **138 tests passed with live checks enabled**, including both ranking populations, the landing overview, market map, quarterly sales, full and partial-postcode home searches and restricted-login checks. The dashboard homepage and health endpoint returned HTTP 200.
 
 ## Build from official downloads
 
@@ -21,7 +21,9 @@ If the project-local server is stopped, start it first with `/Applications/Postg
 .venv/bin/python scripts/build_dashboard_release.py
 ```
 
-The build runner profiles the selected raw files, ingests and reconciles the historical years, runs independent audits, builds the analytical layer and national cache, exports and validates the reports, applies dashboard grants, publishes the release, and prepares the postcode, property-search and market-map queries. It finishes with `src.dashboard_data --check`. These are substantial local batch jobs; keep the selected files and manifest stable throughout the build.
+The build runner profiles the selected raw files, ingests and reconciles the historical years, runs independent audits, builds the analytical layer and national cache, exports and validates the reports, applies dashboard grants, publishes the release, and prepares the postcode, property-search, market-map and top-ten ranking results. It finishes with `src.dashboard_data --check`. These are substantial local batch jobs; keep the selected files and manifest stable throughout the build.
+
+On an already prepared database, build or refresh only the full-history top-ten rankings with `.venv/bin/python -m src.property_rankings --refresh`. The page reads a compact cache tied to the validated release; it does not scan raw sales when a visitor opens it.
 
 Acquisition records each file's source URL, download time, size and SHA-256 in `data/raw/manifest.json`. The historical selection pins those downloaded bytes. Current publisher files can differ from the earlier team's snapshots, so measured counts and prices may differ from the previous audit. Validation compares this build against its own independently measured source profile.
 
@@ -39,7 +41,7 @@ A matching backup and evidence package from the other computer can be used as an
 
 - `backups/property_capstone_dev-20261202-113808.dump` and its checksum sidecar.
 - `data/raw/manifest.json`.
-- The complete `data/historical/` folder, including the selection, profile, audit and business-analysis JSON files.
+- The complete `data/historical/` folder, including the selection, profile, audit and business-analysis JSON files. Include `business_analysis/property_rankings.json` for **Top 10 rankings**.
 
 The original CSVs and postcode ZIP are needed only for a full replay. A database restore still requires the matching compact evidence above. Verify the copied backup against its recorded checksum and follow the [backup and recovery guide](local_backup.md). Use a fresh target rather than replacing a database already populated by the download build, then apply the [dashboard reader grants](security_review.md#recreate-the-local-account).
 
@@ -50,7 +52,7 @@ After restoration and grant setup, register and check the copied release from th
 .venv/bin/python -m src.dashboard_data --check
 ```
 
-Follow the [team setup guide](team_setup.md) for postcode refresh and the property-search and market-map functions required by their dashboard pages.
+Follow the [team setup guide](team_setup.md) for postcode refresh and the property-search and market-map functions required by their dashboard pages. If the copied package lacks `property_rankings.json` or its signature differs from the restored release, run `.venv/bin/python -m src.property_rankings --refresh` using the project administrator configuration. The core release check does not validate this separately pinned ranking cache.
 
 ## Start and stop the local services
 

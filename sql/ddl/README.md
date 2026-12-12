@@ -12,3 +12,19 @@ Apply these scripts in order to a new, empty PostgreSQL development database on 
 | 6 | [06_create_indexes.sql](06_create_indexes.sql) | Adds secondary indexes for the initial access patterns. |
 
 See the [database design](../../docs/database_design.md) for DBeaver setup and the disposable-server validation plan. See the [data model](../../docs/data_model.md) for column and key details.
+
+Each table starts by choosing its **grain**: what one row means. Staging and facts use `(source_file_id, source_row_number)` because revised files may repeat a transaction UUID. Geography and inflation use a source snapshot plus a postcode or month, so joins attach at most one reference row without mixing releases. Primary and unique keys enforce these rules and create their own indexes. Secondary indexes support the date, postcode and reference lookups used by reports.
+
+Raw staging values stay as text so the original file can be audited. Typed core records keep unresolved references as `NULL` with an explicit postcode status. Analytics uses left joins to preserve those sales in quality counts. A missing reference means “unknown”, so it must not silently become a zero price or a discarded sale.
+
+The remaining DDL files belong to later, explicit maintenance commands:
+
+| Script | Purpose and reason |
+| --- | --- |
+| [analytics_foundation.sql](analytics_foundation.sql) | Pins approved property snapshots and shared references, then attaches them to individual transactions. |
+| [analytics_growth.sql](analytics_growth.sql) | Defines consecutive-year growth, complete endpoint comparisons and quality counts consistently. |
+| [postcode_annual.sql](postcode_annual.sql) | Defines the postcode cache. Every hierarchy level calculates medians from individual sales; child medians cannot be added or averaged into a parent median. |
+| [property_sales.sql](property_sales.sql) | Exposes full-postcode sales and distinct address pages through narrowly scoped functions. A 50-home page reads one extra row to detect a next page. |
+| [market_map.sql](market_map.sql) | Exposes annual full-postcode rankings and quarterly region counts without direct fact-table access. |
+
+The Python maintenance modules install or refresh these objects in the required order. Refreshing postcode data publishes its release marker in the same transaction as the cache, so the dashboard can reject mixed releases. The address and map functions use `SECURITY DEFINER` to read owner-controlled tables while granting the dashboard only execution rights. Their fixed `search_path`, qualified object names and removal of default public execution are part of that boundary.

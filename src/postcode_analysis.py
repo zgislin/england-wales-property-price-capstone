@@ -1,4 +1,8 @@
-"""Build and read the release-pinned annual postcode aggregates."""
+"""Build postcode summaries once, then read them against a named dashboard release.
+
+Exact medians need the individual sales, so maintenance does that expensive work.
+Interactive requests read the small aggregate and verify its release marker.
+"""
 
 import argparse
 import logging
@@ -21,7 +25,11 @@ MIN_FREE_BYTES = 25 * 1024**3
 
 
 def validate_hierarchy(connection):
-    """Confirm child counts reconcile to every named parent and population."""
+    """Check counts at each geography level; medians cannot be added this way.
+
+    A full join also catches a missing parent or child group. ``IS DISTINCT
+    FROM`` treats a missing count as a mismatch instead of an unknown comparison.
+    """
     differences, = connection.execute("""
         WITH counts AS (
             SELECT level, area, district, population, sale_year, sum(transaction_count) AS sales
@@ -46,7 +54,11 @@ def validate_hierarchy(connection):
 
 
 def refresh():
-    """Build exact aggregates in one maintenance transaction and grant read access."""
+    """Commit aggregates, validation and their release marker as one unit.
+
+    Readers must never see new summaries labelled with the previous release.
+    The advisory lock prevents two maintenance runs building this cache together.
+    """
     live, _, _ = load_release()
     signature = live_signature(live)
     started = perf_counter()
@@ -57,6 +69,7 @@ def refresh():
         path = Path(directory)
         if disk_usage(path.anchor or path).free < MIN_FREE_BYTES:
             raise RuntimeError("Allow at least 25 GiB free on the PostgreSQL volume.")
+        # Exact ordered aggregates can spill to disk; bound their local resources.
         connection.execute("SET LOCAL work_mem = '128MB'")
         connection.execute("SET LOCAL temp_file_limit = '16GB'")
         connection.execute((ROOT / "sql/ddl/postcode_annual.sql").read_text(encoding="utf-8"))
@@ -70,9 +83,11 @@ def refresh():
             """)
         )
         expected = {(row["sale_year"], row["population"]): row["transaction_count"] for row in live["national"]}
+        # Recheck the approved release after the slow build in case it changed.
         if totals != expected or live_signature(load_release()[0]) != signature:
             raise RuntimeError("Postcode totals or release changed during the refresh.")
         validate_hierarchy(connection)
+        # A literal-valued view is a read-only marker, published in this transaction.
         connection.execute(sql.SQL("""
             CREATE OR REPLACE VIEW analytics.postcode_annual_release AS
             SELECT {}::text AS signature, now_at_refresh.refreshed_at
@@ -90,12 +105,16 @@ def refresh():
 
 
 def normalize(value):
-    """Return a compact, case-insensitive postcode identifier."""
+    """Use one compact uppercase key so spacing/case do not split the same place."""
     return re.sub(r"\s+", "", value).upper()
 
 
 def read_postcodes(signature, statement, params=()):
-    """Execute a fixed aggregate query only when its release matches the dashboard."""
+    """Read the marker and aggregates from one consistent, read-only snapshot.
+
+    A refresh between those reads must not mix releases. SQL parameters keep
+    user-supplied values separate from the fixed query text.
+    """
     try:
         with connect_dashboard() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -110,12 +129,14 @@ def read_postcodes(signature, statement, params=()):
         raise DashboardDataError("The annual postcode aggregates are unavailable. Check the local release and refresh them if needed.") from error
 
 
+# Dependent selectors offer only observed hierarchy keys, avoiding invented places.
 OPTIONS = """
     SELECT DISTINCT area, district, sector FROM analytics.mv_postcode_annual
     WHERE level = %s AND (%s = '' OR area = %s)
       AND (%s = '' OR district = %s)
     ORDER BY area, district, sector
 """
+# The full geography key follows the unique index, including unused components.
 ANNUAL = """
     SELECT sale_year, population, transaction_count, median_nominal_gbp, median_real_gbp,
            mean_nominal_gbp, mean_real_gbp
@@ -126,17 +147,21 @@ ANNUAL = """
 
 
 def options(signature, level, area="", district=""):
-    """Return only observed keys and their validated parent components."""
+    """Restrict each selector to observed children of its chosen parent."""
     return read_postcodes(signature, OPTIONS, (level, area, area, district, district))
 
 
 def annual(signature, level, area, district, sector, population):
-    """Return one postcode series without filling gaps."""
+    """Keep missing years missing so absent sales do not become zero prices."""
     return read_postcodes(signature, ANNUAL, (level, area, district, sector, population))
 
 
 def find(signature, value):
-    """Look for exact observed identifiers, keeping ambiguous compact searches."""
+    """Return exact observed identifiers at any matching hierarchy level.
+
+    Removing sector spacing can make identifiers ambiguous, so return every
+    matching level and let the caller show the available choices.
+    """
     key = normalize(value)
     match = re.fullmatch(r"([A-Z]{1,3})[A-Z0-9]{0,4}", key)
     if not match:
@@ -152,7 +177,7 @@ def find(signature, value):
 
 
 def observations(rows, start, end):
-    """Annotate growth only when two consecutive years have observed sales."""
+    """Compare consecutive calendar years; do not bridge gaps in recorded sales."""
     by_year = {row["sale_year"]: row for row in rows}
     result = []
     for year in range(start, end + 1):
@@ -167,7 +192,7 @@ def observations(rows, start, end):
 
 
 def main():
-    """Run an explicit local aggregate refresh."""
+    """Require --refresh so importing or inspecting this module cannot rebuild data."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--refresh", action="store_true", required=True)
     parser.parse_args()

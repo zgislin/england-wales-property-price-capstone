@@ -1,4 +1,10 @@
-"""Deploy checksum-pinned reporting controls and reusable property price views."""
+"""Build the reporting layer over approved property and reference snapshots.
+
+Small control tables pin source checksums and display names; ordinary views
+expose inflation-adjusted transactions and annual rollups at each geography.
+An optional national materialized view caches only the compact aggregate,
+leaving detailed transaction data in its existing tables.
+"""
 
 import argparse
 import json
@@ -25,7 +31,15 @@ ROLLUPS = {
 
 
 def annual_sql(level):
-    """Generate one ordinary view from the common grain and calculation contract."""
+    """Return annual rollup SQL for a predefined reporting level.
+
+    Each sale contributes to ALL and category A sales also contribute to A, so
+    the populations remain comparable without discarding category B evidence.
+    A median interpolates the two middle values for even counts. Real prices
+    are rounded to integer pennies before interpolation, then scaled back to
+    pounds; this preserves the intended penny or half-penny median precision.
+    Groups below 30 sales remain visible with a low-volume flag.
+    """
     key, name = ROLLUPS[level]
     return f"""
         CREATE OR REPLACE VIEW analytics.vw_annual_{level} AS
@@ -51,17 +65,32 @@ def annual_sql(level):
 
 
 def approved_rows(sources, manifest, registered):
-    """Resolve the explicitly profiled file checksums and exclude unselected revisions."""
+    """Return (source ID, year, slot) rows for the explicitly profiled checksums.
+
+    Slot 0 means a whole-year file; slots 1 and 2 identify the split pair. The
+    source-selection view uses these slots to exclude incomplete or overlapping
+    bundles, while checksum lookup prevents a revised file being auto-approved.
+    """
     approved = []
     for source in sources:
         key = ("PRICE_PAID", source.path, manifest[source.path]["sha256"])
-        slot = 1 if source.path.endswith("-part1.csv") else 2 if source.path.endswith("-part2.csv") else 0
+        if source.path.endswith("-part1.csv"):
+            slot = 1
+        elif source.path.endswith("-part2.csv"):
+            slot = 2
+        else:
+            slot = 0
         approved.append((registered[key], int(source.release), slot))
     return approved
 
 
 def provisional_rows(connection, geo, cpih):
-    """Admit a uniquely registered and reconciled whole 2026 file, if present."""
+    """Return an optional reconciled 2026 whole-file control row.
+
+    A unique registered snapshot must have balanced staging/fact counts, only
+    2026 dates and the pinned geography/CPIH IDs. It remains provisional so a
+    partial current year cannot be presented as a complete annual comparison.
+    """
     rows = connection.execute("""
         SELECT source_file_id FROM core.source_file
         WHERE dataset = 'PRICE_PAID' AND source_key = 'price_paid/pp-2026.csv'
@@ -87,7 +116,13 @@ def provisional_rows(connection, geo, cpih):
 
 
 def seed_controls(connection):
-    """Register the validated reporting list and official May 2026 display names."""
+    """Seed and verify source approvals, reference IDs and official display names.
+
+    All controls come from checksum-pinned files. Replaying this operation is
+    safe only when existing rows equal the full expected seed; ON CONFLICT alone
+    would silently retain stale or extra approvals. March 2026 is the fixed
+    purchasing-power reference for every inflation-adjusted transaction.
+    """
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     sources, manifest = selected_inputs(plan)
     registered = {(dataset, path, checksum): identifier
@@ -113,10 +148,13 @@ def seed_controls(connection):
         raise ValueError("Existing reporting reference release differs from the verified inputs")
     with ZipFile(verified_file(POSTCODES, manifest)) as archive:
         lookups = geography_lookups(archive)
-    names = [(geo, kind, code, name, f"May 2026 ONSPD Documents/{kind}")
-             for kind in ("CTRY", "RGN") for code, name in lookups[kind].items()]
-    names.extend((geo, "CTRY", code, name, "May 2026 ONSPD User Guide, Annex A")
-                 for code, name in COUNTRY_NAMES.items() if code not in lookups["CTRY"])
+    names = []
+    for kind in ("CTRY", "RGN"):
+        for code, name in lookups[kind].items():
+            names.append((geo, kind, code, name, f"May 2026 ONSPD Documents/{kind}"))
+    for code, name in COUNTRY_NAMES.items():
+        if code not in lookups["CTRY"]:
+            names.append((geo, "CTRY", code, name, "May 2026 ONSPD User Guide, Annex A"))
     with connection.cursor() as cursor:
         cursor.executemany("INSERT INTO analytics.approved_property_snapshot VALUES (%s, %s, %s) "
                            "ON CONFLICT DO NOTHING", snapshots)
@@ -131,7 +169,12 @@ def seed_controls(connection):
 
 
 def deploy(connection):
-    """Create ordinary views and scoped reporting tables in one atomic transaction."""
+    """Deploy reporting controls and views inside the caller's atomic transaction.
+
+    The shared advisory lock prevents deployment racing with ingestion. A failed
+    seed or view statement rolls back the layer together rather than exposing a
+    mixture of old and new reporting definitions.
+    """
     verify_target(connection)
     connection.execute("SELECT pg_advisory_xact_lock(313426899)")
     connection.execute((ROOT / "sql/ddl/analytics_foundation.sql").read_text(encoding="utf-8"))
@@ -147,7 +190,11 @@ def deploy(connection):
 
 
 def main():
-    """Deploy the analytical layer to the verified local development database."""
+    """Deploy reporting views, or refresh the national cache with --cache-national.
+
+    The connection context commits only after deployment or refresh completes.
+    Cache timing evidence is written afterward so it describes committed work.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-national", action="store_true",
                         help="build or refresh the small national summary cache")
@@ -164,7 +211,12 @@ def main():
 
 
 def cache_national(connection):
-    """Materialise only the small national rollup and time a representative query."""
+    """Refresh the compact national cache and return its size, timing and sample.
+
+    A materialized view stores results for faster repeated dashboard reads.
+    Reconcile its complete ALL population to the current independent source
+    profile before commit; a successful refresh alone does not prove coverage.
+    """
     verify_target(connection)
     connection.execute("SELECT pg_advisory_xact_lock(313426899)")
     started = perf_counter()

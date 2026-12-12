@@ -1,4 +1,6 @@
 -- Category and geography status counts for the entire selected source population.
+-- Join only source approval, not geography, so unmatched sales remain in the
+-- denominator. Output year/category counts supports A-versus-ALL comparisons.
 SELECT a.sale_year, f.ppd_category, COUNT(*) AS transaction_count,
        COUNT(*) FILTER (WHERE f.price_gbp >= 100000000) AS extreme_count,
        COUNT(*) FILTER (WHERE f.postcode_match_status = 'MISSING_POSTCODE') AS missing_count,

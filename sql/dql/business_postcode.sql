@@ -1,4 +1,7 @@
 -- Purposefully scan three complete years, rather than all 31 at detailed postcodes.
+-- Each level's medians come from transactions at that level. Only named groups
+-- with both endpoints and >=30 sales enter rankings. Keep excluded-group counts
+-- in summary rows so a top/bottom list does not hide missing or thin evidence.
 WITH annual AS (
     SELECT 'area' AS reporting_level, sale_year, group_key, transaction_count, median_real_gbp
     FROM analytics.vw_annual_postcode_area

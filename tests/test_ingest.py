@@ -1,4 +1,8 @@
-"""Exercise acquisition with small files and simulated HTTP responses."""
+"""Protect acquisition integrity using small fixtures and simulated HTTP only.
+
+These tests check resumable downloads, provenance and archive handling without
+requesting real publisher data or changing the project's saved snapshots.
+"""
 
 import io
 import json
@@ -13,9 +17,10 @@ from src.config import CPIH, POSTCODES, PROPERTY_2025
 
 
 class Response:
-    """Supply the response fields and chunk iterator used by the downloader."""
+    """Provide the small subset of requests.Response used by acquisition tests."""
 
     def __init__(self, content=b"", *, length=None, text="", interrupted=False):
+        """Set payload/header fixtures, optionally simulating truncation or a drop."""
         self.content = content
         self.headers = {"Content-Length": str(len(content) if length is None else length)}
         self.status_code = 200
@@ -24,16 +29,18 @@ class Response:
         self.interrupted = interrupted
 
     def __enter__(self):
+        """Return the fake response for the downloader's context manager."""
         return self
 
     def __exit__(self, *args):
+        """Leave exceptions unsuppressed so retry and failure paths are exercised."""
         return False
 
     def raise_for_status(self):
-        """Represent a successful HTTP response."""
+        """Represent HTTP success; these fixtures test content and transfer errors."""
 
     def iter_content(self, chunk_size):
-        """Yield multiple chunks or simulate a dropped connection."""
+        """Yield two byte chunks, optionally raising between them to mimic a drop."""
         yield self.content[:8]
         if self.interrupted:
             raise requests.ConnectionError("Disconnected")
@@ -42,7 +49,7 @@ class Response:
 
 @pytest.fixture(autouse=True)
 def skip_retry_wait(monkeypatch):
-    """Run retry tests without waiting between attempts."""
+    """Replace retry sleep in every test so failure scenarios stay fast/offline."""
     monkeypatch.setattr(ingest.time, "sleep", lambda seconds: None)
 
 
@@ -50,6 +57,7 @@ PROPERTY_ROW = b"{id},200000,2025-03-01 00:00,SW1A 1AA,D,N,F,1,,Street,,Town,Dis
 
 
 def test_streams_property_and_skips_valid_copy(tmp_path):
+    """Reuse matching bytes but re-download same-size changes detected by SHA-256."""
     session = Mock()
     session.get.return_value = Response(PROPERTY_ROW)
     ingest.acquire(session, [PROPERTY_2025], tmp_path)
@@ -70,6 +78,7 @@ def test_streams_property_and_skips_valid_copy(tmp_path):
 
 
 def test_retry_after_disconnect(tmp_path):
+    """A dropped stream must restart cleanly and leave no partial published file."""
     session = Mock()
     session.get.side_effect = [Response(PROPERTY_ROW, interrupted=True), Response(PROPERTY_ROW)]
     ingest.acquire(session, [PROPERTY_2025], tmp_path)
@@ -83,6 +92,7 @@ def test_retry_after_disconnect(tmp_path):
     Response(b"<html>Temporary error</html>"),
 ])
 def test_invalid_download_is_never_published(tmp_path, response):
+    """Wrong lengths and error-page payloads must never gain a final file/manifest."""
     session = Mock()
     session.get.return_value = response
     with pytest.raises(ingest.AcquisitionError):
@@ -94,6 +104,7 @@ def test_invalid_download_is_never_published(tmp_path, response):
 
 
 def test_preserves_full_cpih_csv(tmp_path):
+    """Acquisition must retain annual/quarterly CPIH rows for source provenance."""
     data = b'"Title","CPIH INDEX"\n"2025","138.0"\n"2026 Q1","140.0"\n"2026 MAR","140.8"\n'
     session = Mock()
     session.get.return_value = Response(data)
@@ -102,7 +113,7 @@ def test_preserves_full_cpih_csv(tmp_path):
 
 
 def postcode_zip(extra=None):
-    """Build a minimal archive with the expected CSV and guide."""
+    """Return minimal postcode ZIP bytes, optionally adding an unsafe member path."""
     data = io.BytesIO()
     with ZipFile(data, "w") as archive:
         archive.writestr("Data/postcodes.csv", "pcd\nSW1A 1AA\n")
@@ -113,6 +124,7 @@ def postcode_zip(extra=None):
 
 
 def test_zip_is_preserved_and_missing_extraction_is_repaired(tmp_path):
+    """Repair missing extracted files from verified ZIP bytes without downloading."""
     session = Mock()
     data = postcode_zip()
     session.get.return_value = Response(data)
@@ -127,6 +139,7 @@ def test_zip_is_preserved_and_missing_extraction_is_repaired(tmp_path):
 
 
 def test_zip_cannot_escape_output(tmp_path):
+    """Reject path traversal before any staged archive contents are published."""
     session = Mock()
     session.get.return_value = Response(postcode_zip("../outside.txt"))
     with pytest.raises(ingest.AcquisitionError, match="Unsafe path"):
@@ -136,6 +149,7 @@ def test_zip_cannot_escape_output(tmp_path):
 
 
 def test_year_selection_uses_published_links(tmp_path):
+    """Select both published split parts in order and keep the pinned 2025 URL."""
     session = Mock()
     host = "http://prod.publicdata.landregistry.gov.uk.s3-website-eu-west-1.amazonaws.com"
     session.get.return_value = Response(text="".join(
@@ -150,6 +164,7 @@ def test_year_selection_uses_published_links(tmp_path):
 
 
 def test_all_requires_contiguous_coverage():
+    """A missing year must fail instead of silently creating an incomplete history."""
     session = Mock()
     host = PROPERTY_2025.url.rsplit("/", 1)[0]
     session.get.side_effect = [

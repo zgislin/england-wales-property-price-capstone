@@ -1,4 +1,9 @@
-"""Connect to and validate the dedicated local capstone database."""
+"""Guard access to the local capstone database and install its ingestion schema.
+
+Loaders use the administrative connection; the dashboard has a separate reader
+login and secret. Both paths enforce the same local database target so a copied
+environment setting cannot redirect setup or ingestion to another database.
+"""
 
 import argparse
 import logging
@@ -33,14 +38,23 @@ class ConfigurationError(Exception):
 
 
 def connect():
-    """Open a local connection using environment variables or the root .env file."""
+    """Return an administrative connection using environment or root .env settings.
+
+    The caller owns the connection context and therefore its commit or rollback.
+    Password interpolation is disabled so characters in a secret remain literal.
+    """
     load_dotenv(ROOT / ".env", interpolate=False)
     return _connect(os.getenv("PGUSER"), os.getenv("PGPASSWORD"),
                     "Set PGUSER and PGPASSWORD in the local .env file.")
 
 
 def connect_dashboard():
-    """Open the dashboard login with its own secret and no admin fallback."""
+    """Return the fixed dashboard reader login using its separate password.
+
+    Reading .env.dashboard directly avoids loading administrative credentials
+    into this path. A missing reader password is an error, never an admin fallback.
+    Database grants, rather than the Python caller, enforce the reader's limits.
+    """
     settings = dotenv_values(ROOT / ".env.dashboard", interpolate=False)
     password = os.environ.get("DASHBOARD_PGPASSWORD", settings.get("DASHBOARD_PGPASSWORD"))
     return _connect(DASHBOARD_USER, password,
@@ -48,7 +62,12 @@ def connect_dashboard():
 
 
 def _connect(username, password, missing_message, settings=None):
-    """Validate the local target and establish the requested connection."""
+    """Validate settings and return a connection pinned to the loopback interface.
+
+    Environment settings override file settings, but cannot override the target
+    guard. Supplying hostaddr also avoids a hostname resolving outside loopback.
+    Configuration errors contain setup advice without including secret values.
+    """
     settings = settings or {}
     host = os.getenv("PGHOST", settings.get("PGHOST") or "localhost")
     database = os.getenv("PGDATABASE", settings.get("PGDATABASE") or TARGET)
@@ -71,7 +90,11 @@ def _connect(username, password, missing_message, settings=None):
 
 
 def verify_target(connection):
-    """Confirm the server-side database and PostgreSQL version before any DDL."""
+    """Check the server's actual database and version before project operations.
+
+    Client settings alone cannot prove which database answered. PostgreSQL 15 is
+    the minimum supported version for the checked-in schema definitions.
+    """
     target, version = connection.execute(
         "SELECT current_database(), current_setting('server_version')"
     ).fetchone()
@@ -83,7 +106,12 @@ def verify_target(connection):
 
 
 def verify_catalog(connection):
-    """Verify the three schemas and the ingestion-owned table contracts."""
+    """Reject incomplete or changed ingestion tables, constraints and indexes.
+
+    Exact inventories catch schema drift before a load can rely on missing
+    validation or keys. Analytics objects are managed separately, so this check
+    requires its schema but inventories only staging and core tables.
+    """
     schemas = set(TABLES)
     present = {name for name, in connection.execute(
         "SELECT nspname FROM pg_namespace WHERE nspname = ANY(%s)", (sorted(schemas),)
@@ -96,7 +124,10 @@ def verify_catalog(connection):
         FROM information_schema.tables
         WHERE table_schema = ANY(%s) AND table_type = 'BASE TABLE'
     """, (ingestion_schemas,)).fetchall()
-    expected = {(schema, table) for schema, tables in TABLES.items() for table in tables}
+    expected = set()
+    for schema, tables in TABLES.items():
+        for table in tables:
+            expected.add((schema, table))
     if set(rows) != expected:
         raise ConfigurationError("The project table inventory differs from the expected eight tables.")
     constraints = connection.execute("""
@@ -146,7 +177,13 @@ def verify_catalog(connection):
 
 
 def setup(connection):
-    """Create the project atomically or validate an already complete installation."""
+    """Create or verify the schema inside the caller's single transaction.
+
+    The transaction lock prevents concurrent setup/load commands from racing.
+    Existing installations are verified instead of replaying DDL. Synthetic
+    inserts exercise constraints inside a savepoint that is always rolled back,
+    so successful validation cannot leave example records in the database.
+    """
     connection.execute("SELECT pg_advisory_xact_lock(313426899)")
     present = {
         row[0] for row in connection.execute(

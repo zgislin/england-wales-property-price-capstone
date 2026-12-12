@@ -1,4 +1,9 @@
-"""Official source URLs and local locations for data acquisition."""
+"""Keep the official data sources and raw-file locations in one place.
+
+The download and historical workflows share these definitions so the same
+release has the same URL and relative path throughout the pipeline. Importing
+this module only describes sources; it does not make network requests.
+"""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +22,12 @@ PROPERTY_HOSTS = {
 
 @dataclass(frozen=True)
 class Source:
-    """Describe one published file and its path relative to the raw directory."""
+    """Describe one published file without downloading it.
+
+    ``url`` records the publisher, ``path`` is relative to ``RAW_DIR``, and
+    ``dataset``/``release`` tell validation which format and period to expect.
+    Frozen instances prevent a selected source from changing during a run.
+    """
 
     url: str
     path: str

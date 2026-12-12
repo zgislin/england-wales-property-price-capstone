@@ -1,4 +1,9 @@
-"""Validate exported business analysis totals, prices and comparison rules."""
+"""Independently check exported business reports against raw-file evidence.
+
+Recompute growth in Decimal arithmetic, reconcile reporting populations and
+check endpoint median evidence. Validation names discrepancies without changing
+the reports, so a failed check remains available for diagnosis.
+"""
 
 import json
 from collections import Counter
@@ -9,20 +14,36 @@ from .historical import OUTPUT, write_json
 
 
 def growth(current, previous):
-    """Calculate percentage growth using the earlier value and PostgreSQL rounding."""
+    """Return four-decimal percentage growth, or None without a valid baseline.
+
+    Growth is 100 * (current - previous) / previous: the earlier value is the
+    denominator. Decimal avoids binary float errors, and ROUND_HALF_UP mirrors
+    PostgreSQL numeric rounding. A missing value or zero baseline is undefined.
+    """
     if current is None or previous is None or Decimal(previous) == 0:
         return None
-    return (100 * (Decimal(current) - Decimal(previous)) / Decimal(previous)).quantize(
-        Decimal("0.0001"), rounding=ROUND_HALF_UP
-    )
+    current_value = Decimal(current)
+    previous_value = Decimal(previous)
+    percentage_change = 100 * (current_value - previous_value) / previous_value
+    return percentage_change.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
 def validate(reports, profile):
-    """Return named exceptions without rewriting disagreeing results."""
+    """Return differences between aggregate report rows and the source profile.
+
+    Checks cover each complete year in both A and ALL populations, reconcile
+    grouped counts to national totals, independently verify endpoint medians
+    and recompute growth. Rankings require at least 30 sales at both endpoints
+    so sparse postcode groups cannot appear as well-supported comparisons.
+    """
     differences = []
     national = {(row["sale_year"], row["population"]): row for row in reports["national"]}
     years = range(1995, 2026)
-    if set(national) != {(year, population) for year in years for population in ("A", "ALL")}:
+    expected_periods = set()
+    for year in years:
+        for population in ("A", "ALL"):
+            expected_periods.add((year, population))
+    if set(national) != expected_periods:
         return ["National reporting periods or populations differ"]
     for year in years:
         expected = profile["years"][str(year)]
@@ -31,8 +52,11 @@ def validate(reports, profile):
             row = national[year, population]
             if row["transaction_count"] != expected_count:
                 differences.append(f"{year} {population} volume")
-            if population == "ALL" and Decimal(row["median_nominal_gbp"]) != Decimal(str(expected["median_price"])):
-                differences.append(f"{year} combined nominal median")
+            if population == "ALL":
+                nominal_median = Decimal(row["median_nominal_gbp"])
+                source_median = Decimal(str(expected["median_price"]))
+                if nominal_median != source_median:
+                    differences.append(f"{year} combined nominal median")
             for measure in ("real", "nominal"):
                 column = f"median_{measure}_gbp"
                 base = national[1995, population]
@@ -42,6 +66,8 @@ def validate(reports, profile):
                     actual = None if row[field] is None else Decimal(row[field])
                     if actual != growth(row[column], comparator.get(column)):
                         differences.append(f"{year} {population} {field}")
+    # Endpoint checks compare the cached rollup with independent transaction
+    # queries; middle-rank price frequencies verify the median calculation too.
     if len(reports["check_national"]) != 4 or not all(row["exact_match"] for row in reports["check_national"]):
         differences.append("Cached endpoint verification")
     if len(reports["check_median"]) != 8:
@@ -51,6 +77,8 @@ def validate(reports, profile):
         column = "median_nominal_gbp" if row["metric"] == "nominal" else "median_real_gbp"
         if Decimal(row["median_gbp"]) != Decimal(cache[column]):
             differences.append(f"Independent median {row['sale_year']} {row['population']} {row['metric']}")
+    # Each reporting level partitions the national population. Requiring the
+    # expected period/population keys catches omitted groups as well as bad sums.
     for table in ("region", "country_type"):
         counts = Counter()
         for row in reports[table]:
@@ -91,19 +119,27 @@ def validate(reports, profile):
             row["end_real_gbp"], row["start_real_gbp"]
         ):
             differences.append(f"Postcode growth mismatch: {row['group_key']}")
-    quality = {key: sum(row[key] for row in reports["quality"])
-               for key in ("transaction_count", "missing_count", "unmatched_count")}
-    if quality != {"transaction_count": profile["total_rows"],
-                   "missing_count": sum(row["counts"].get("missing_postcode", 0)
-                                        for row in profile["years"].values()),
-                   "unmatched_count": sum(row["counts"].get("unmatched_postcode", 0)
-                                          for row in profile["years"].values())}:
+    quality = {}
+    for key in ("transaction_count", "missing_count", "unmatched_count"):
+        quality[key] = sum(row[key] for row in reports["quality"])
+    expected_quality = {
+        "transaction_count": profile["total_rows"],
+        "missing_count": sum(row["counts"].get("missing_postcode", 0)
+                             for row in profile["years"].values()),
+        "unmatched_count": sum(row["counts"].get("unmatched_postcode", 0)
+                               for row in profile["years"].values()),
+    }
+    if quality != expected_quality:
         differences.append("Geography quality totals")
     return differences
 
 
 def main():
-    """Validate the saved SQL aggregates and record any differences."""
+    """Save validation differences before failing, leaving report evidence intact.
+
+    This command reads exported files only and needs no database connection.
+    The saved validation.json makes a failed run reviewable after the CLI exits.
+    """
     names = ("national", "region", "country_type", "country_type_growth", "postcode",
              "quality", "check_national", "check_median")
     reports = {name: json.loads((REPORT_DIR / f"{name}.json").read_text(encoding="utf-8"))["rows"]

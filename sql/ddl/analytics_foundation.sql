@@ -1,3 +1,5 @@
+-- One approved file per year/slot selects a release without rewriting raw facts.
+-- Slot 0 is a complete annual file; slots 1 and 2 form a split annual bundle.
 CREATE TABLE IF NOT EXISTS analytics.approved_property_snapshot (
     source_file_id BIGINT PRIMARY KEY REFERENCES core.source_file (source_file_id),
     sale_year INTEGER NOT NULL CHECK (sale_year BETWEEN 1995 AND 2026),
@@ -5,6 +7,8 @@ CREATE TABLE IF NOT EXISTS analytics.approved_property_snapshot (
     UNIQUE (sale_year, slot)
 );
 
+-- A TRUE-only primary key allows at most one shared reference policy.
+-- Pin geography and March 2026 CPIH so all reporting uses the same context.
 CREATE TABLE IF NOT EXISTS analytics.reference_release (
     singleton BOOLEAN PRIMARY KEY CHECK (singleton),
     geography_source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
@@ -14,6 +18,7 @@ CREATE TABLE IF NOT EXISTS analytics.reference_release (
         REFERENCES core.dim_inflation (source_file_id, month_start)
 );
 
+-- Labels belong to a geography snapshot and code type; codes alone can overlap.
 CREATE TABLE IF NOT EXISTS analytics.geography_name (
     geography_source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     code_type TEXT NOT NULL CHECK (code_type IN ('CTRY', 'RGN')),
@@ -23,6 +28,8 @@ CREATE TABLE IF NOT EXISTS analytics.geography_name (
     PRIMARY KEY (geography_source_file_id, code_type, code)
 );
 
+-- Restate each sale in reference-month pounds before aggregating its real price.
+-- STRICT preserves missing inputs as NULL; guarded division rejects bad indexes.
 CREATE OR REPLACE FUNCTION analytics.real_price(
     nominal BIGINT, sale_index NUMERIC, reference_index NUMERIC
 ) RETURNS NUMERIC LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
@@ -30,12 +37,15 @@ CREATE OR REPLACE FUNCTION analytics.real_price(
                 THEN nominal::NUMERIC * reference_index / NULLIF(sale_index, 0) END
 $$;
 
+-- Share one percentage definition across reports. NULLIF leaves a zero baseline
+-- undefined instead of raising an error or inventing a growth rate.
 CREATE OR REPLACE FUNCTION analytics.price_growth(
     current_price NUMERIC, previous_price NUMERIC
 ) RETURNS NUMERIC LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT ROUND(100 * (current_price - previous_price) / NULLIF(previous_price, 0), 4)
 $$;
 
+-- Exclude incomplete split bundles so a half-loaded year is never a full year.
 CREATE OR REPLACE VIEW analytics.vw_approved_property_sources AS
 WITH complete_bundles AS (
     SELECT sale_year
@@ -48,6 +58,9 @@ SELECT p.source_file_id, p.sale_year, p.slot,
 FROM analytics.approved_property_snapshot AS p
 JOIN complete_bundles USING (sale_year);
 
+-- Preserve one row per approved source transaction while attaching references.
+-- Unique dimension keys prevent join multiplication. LEFT JOIN retains sales
+-- with unresolved geography/CPIH so quality reports and denominators stay honest.
 CREATE OR REPLACE VIEW analytics.vw_property_transactions AS
 SELECT f.source_transaction_id AS transaction_id,
        f.source_file_id, f.source_row_number, s.source_key, s.sha256 AS source_sha256,
@@ -62,6 +75,7 @@ SELECT f.source_transaction_id AS transaction_id,
        postcode.outward AS postcode_district,
        postcode.outward || ' ' || SUBSTRING(g.normalized_postcode FROM LENGTH(g.normalized_postcode) - 2 FOR 1)
            AS postcode_sector,
+       -- Wales uses a placeholder region code; its country name supplies a label.
        g.region_code, COALESCE(region.display_name,
            CASE WHEN g.country_code = 'W92000004' AND g.region_code = 'W99999999'
                 THEN country.display_name END) AS region_name,
@@ -70,6 +84,7 @@ SELECT f.source_transaction_id AS transaction_id,
 FROM core.fact_transactions AS f
 JOIN analytics.vw_approved_property_sources AS approved ON approved.source_file_id = f.source_file_id
 JOIN core.source_file AS s ON s.source_file_id = f.source_file_id
+-- The singleton policy supplies one shared reference, not one policy per sale.
 CROSS JOIN analytics.reference_release AS policy
 JOIN core.dim_inflation AS r
   ON (r.source_file_id, r.month_start) = (policy.cpih_source_file_id, policy.reference_month)
@@ -86,6 +101,8 @@ LEFT JOIN analytics.geography_name AS country
 LEFT JOIN analytics.geography_name AS region
   ON (region.geography_source_file_id, region.code_type, region.code) =
      (g.source_file_id, 'RGN', g.region_code)
+-- Parse only recognised full postcodes; malformed matched keys remain unresolved
+-- at area/district/sector level instead of creating invented reporting groups.
 CROSS JOIN LATERAL (
     SELECT CASE WHEN g.normalized_postcode ~ '^(GIR0AA|[A-Z]{1,2}[0-9][A-Z0-9]?[0-9][A-Z]{2})$'
                 THEN LEFT(g.normalized_postcode, -3) END AS outward

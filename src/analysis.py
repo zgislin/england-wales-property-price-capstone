@@ -1,4 +1,10 @@
-"""Execute and export the capstone's read-only business analysis queries."""
+"""Run approved business SELECTs and export compact, reusable report artifacts.
+
+SQL files define the questions and reporting populations. Python supplies their
+parameters, records elapsed time and writes JSON/CSV aggregates; it does not
+load raw sales or update project tables. Decimal values remain text on export
+so later validation can reconstruct their exact values.
+"""
 
 import argparse
 import csv
@@ -18,7 +24,13 @@ REPORTS = (
 
 
 def execute_report(connection, name, *, plan=False):
-    """Return one approved SELECT result with its client elapsed time."""
+    """Return named rows or an actual plan for a report name from REPORTS.
+
+    The caller establishes a read-only transaction. Country/type growth consumes
+    the previously exported annual aggregate as JSON, avoiding another expensive
+    full-history aggregation. plan=True uses EXPLAIN ANALYZE, which executes the
+    SELECT and returns timing/plan evidence instead of report rows.
+    """
     statement = (ROOT / "sql/dql" / f"business_{name}.sql").read_text(encoding="utf-8")
     parameters = None
     if name == "country_type_growth":
@@ -36,7 +48,12 @@ def execute_report(connection, name, *, plan=False):
 
 
 def export(name, result):
-    """Write only compact aggregate outputs, retaining exact decimal text."""
+    """Write JSON and, for row results, CSV while retaining exact decimal text.
+
+    CSV is written to a temporary sibling then replaced, so an interrupted
+    export cannot leave a partially written CSV at the published report path.
+    Execution-plan results have no rows and therefore need only JSON.
+    """
     write_json(REPORT_DIR / f"{name}.json", result)
     if "rows" in result:
         path = REPORT_DIR / f"{name}.csv"
@@ -49,7 +66,12 @@ def export(name, result):
 
 
 def main():
-    """Run requested reports against the verified target in a read-only transaction."""
+    """Run CLI-selected reports with a verified target and read-only transaction.
+
+    Read-only mode is an additional guard on this administrative connection;
+    dashboard requests use a separate restricted login elsewhere in the project.
+    work_mem applies only to this transaction's analytical sorting/aggregation.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", choices=REPORTS, nargs="+")
     parser.add_argument("--explain", action="store_true", help="record an actual query plan")

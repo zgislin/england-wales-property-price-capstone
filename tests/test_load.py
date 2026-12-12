@@ -12,6 +12,7 @@ from src.profile import month_span
 
 
 def test_property_preserves_extreme_category_b_and_normalizes_postcode():
+    """Retain valid extreme sales and category lineage while rejecting zero prices."""
     row = ["{42C129E4-C259-60A9-E063-4804A8C0C25D}", "793020000", "2025-05-01 00:00",
            " sw1a  1aa ", "O", "N", "F", "1", "", "", "", "", "", "", "B", "C"]
     _, day, price, key = property_values(row)
@@ -22,6 +23,7 @@ def test_property_preserves_extreme_category_b_and_normalizes_postcode():
 
 
 def test_monthly_cpih_keeps_precision_and_rejects_a_gap():
+    """Keep decimal precision and require one CPIH value per reporting month."""
     labels = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
     rows = [("CDID", "L522"), ("Release date", "18-11-2026"), ("1995", "64.0"), ("1995 Q1", "64.0")]
     for period in month_span(date(1995, 1, 1), date(2026, 3, 1)):
@@ -37,6 +39,7 @@ def test_monthly_cpih_keeps_precision_and_rejects_a_gap():
 
 
 def test_postcode_cleaner_keeps_terminated_keys_and_resolves_official_names():
+    """Keep historical postcode joins without accepting contradictory source keys."""
     cleaner = PostcodeCleaner({"CTRY": {"W92000004": "Wales"}, "RGN": {}, "LAD": {"W06": "Cardiff"}})
     row = [""] * len(POSTCODE_FIELDS)
     row[:5] = ["CF10AA", "CF1  0AA", "CF1 0AA", "200101", "202003"]
@@ -52,6 +55,7 @@ def test_postcode_cleaner_keeps_terminated_keys_and_resolves_official_names():
 
 
 def test_source_rows_reports_bad_width(tmp_path):
+    """Identify the failing logical CSV record after excluding the header."""
     path = tmp_path / "test.csv"
     path.write_text("first,second\nok,fine\nbad\n", encoding="utf-8")
     rows = source_rows(path, ["first", "second"], header=True)
@@ -61,6 +65,7 @@ def test_source_rows_reports_bad_width(tmp_path):
 
 
 def test_staging_copy_keeps_lineage_and_empty_source_values():
+    """Preserve blank raw values and one-based row lineage through streaming COPY."""
     connection = MagicMock()
     writer = connection.cursor.return_value.__enter__.return_value.copy.return_value.__enter__.return_value
     assert stage(connection, "cpih", ["label", "value"], 42, iter([["Title", "L522"], ["PreUnit", ""]])) == 2
@@ -70,6 +75,7 @@ def test_staging_copy_keeps_lineage_and_empty_source_values():
 
 
 def test_existing_snapshot_set_is_replayed_only_if_it_matches():
+    """Make exact replay idempotent while rejecting a changed checksum at the same path."""
     connection = Mock()
     manifest = {source.path: {"sha256": "same"} for source in SOURCES.values()}
     connection.execute.return_value.fetchall.return_value = [

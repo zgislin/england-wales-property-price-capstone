@@ -1,4 +1,7 @@
 -- Annual Category A trends and the alternate population at all comparison endpoints.
+-- Compute endpoint growth once per population/region, then attach it to the
+-- region's 2025 row. NULL-safe keys retain the unresolved region for review.
+-- Rank only named regions with >=30 transactions at both long-term endpoints.
 WITH annual AS (
     SELECT sale_year, population, group_key, group_name, transaction_count, median_nominal_gbp,
            median_real_gbp, mean_nominal_gbp

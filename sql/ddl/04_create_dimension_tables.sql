@@ -1,4 +1,7 @@
 -- Geography answers where, using the selected ONSPD file as the boundary context.
+-- Grain: one compact postcode per source snapshot, allowing boundary revisions.
+-- Unknown dates/codes remain NULL; CHECK permits those NULLs but rejects invalid
+-- supplied dates. The display/key check keeps joins independent of spacing.
 CREATE TABLE core.dim_geography (
     source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     normalized_postcode TEXT NOT NULL,
@@ -23,6 +26,8 @@ CREATE TABLE core.dim_geography (
 );
 
 -- One finite, positive L522 index per month per file snapshot.
+-- A month-start key makes each transaction month join to at most one index.
+-- A zero or infinite index would make real-price division meaningless.
 CREATE TABLE core.dim_inflation (
     source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     month_start DATE NOT NULL,
@@ -37,6 +42,7 @@ CREATE TABLE core.dim_inflation (
 );
 
 -- The loader will populate the five publisher codes and their labels.
+-- A fixed vocabulary catches typos while a separate label stays readable.
 CREATE TABLE core.dim_property_type (
     property_type_code TEXT PRIMARY KEY,
     property_type_name TEXT NOT NULL UNIQUE,

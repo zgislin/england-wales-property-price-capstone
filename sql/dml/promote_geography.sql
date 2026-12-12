@@ -1,3 +1,6 @@
+-- Input: one validated ONSPD source_file_id, bound by the loader.
+-- Keep snapshot + compact postcode as the grain so later releases can coexist.
+-- Empty optional publisher codes/dates become NULL, not invented geography.
 INSERT INTO core.dim_geography (
     source_file_id, normalized_postcode, display_postcode, introduction_month,
     termination_month, country_code, region_code, local_authority_code

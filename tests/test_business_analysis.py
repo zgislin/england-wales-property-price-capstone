@@ -18,11 +18,17 @@ from src.historical import OUTPUT
     ("105.00125", "100", Decimal("5.0013")), ("500", "0", None), (None, "100", None),
 ])
 def test_growth_uses_prior_value_and_decimal_rounding(current, previous, expected):
+    """Use the earlier price as denominator and match PostgreSQL decimal rounding."""
     assert growth(current, previous) == expected
 
 
 @pytest.mark.skipif(os.getenv("CAPSTONE_TEST_DB") != "1", reason="requires the local database")
 def test_live_business_queries_plan_and_national_counts_reconcile():
+    """Require every report to plan and national populations to match source coverage.
+
+    An explicit read-only transaction protects project tables while the queries
+    are checked against the complete historical profile.
+    """
     with connect() as connection:
         connection.execute("SET TRANSACTION READ ONLY")
         verify_target(connection)

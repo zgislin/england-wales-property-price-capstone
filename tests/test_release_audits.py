@@ -14,6 +14,7 @@ from src.history_audit import audit_differences as historical_differences
 
 
 def measurements():
+    """Return a tiny independent profile with varied join statuses and categories."""
     return {
         "total_rows": 7, "snapshots": {"price_paid/pp-1995.csv": "first", "price_paid/pp-2025.csv": "last"},
         "years": {
@@ -30,6 +31,7 @@ def measurements():
 
 
 def test_analytical_audit_reconciles_revised_sources_and_rejects_mismatch():
+    """Accept source-based expectations while detecting a lost row or one-penny error."""
     profile = measurements()
     monthly = {"2025-01": [Decimal("125")], "2026-03": [Decimal("140.8")]}
     example = ["uuid", "100", "2025-01-01 00:00"]
@@ -51,6 +53,7 @@ def test_analytical_audit_reconciles_revised_sources_and_rejects_mismatch():
 
 
 def test_historical_audit_uses_measured_reference_counts():
+    """Compare loaded lookup sizes with this release's measurements, not fixed totals."""
     profile = measurements()
     manifest = {CPIH.path: {"sha256": "cpih"}, POSTCODES.path: {"sha256": "postcodes"}}
     lookups = {"postcode_rows": 57, "cpih_rows": 13, "property_types": 5}
@@ -85,6 +88,7 @@ def test_historical_audit_uses_measured_reference_counts():
 
 @pytest.mark.parametrize("cache_count", [7, 8])
 def test_national_cache_checks_current_profile(tmp_path, monkeypatch, cache_count):
+    """Reject a refreshed cache whose complete population differs from the source profile."""
     (tmp_path / "profile.json").write_text(json.dumps({"total_rows": 7}))
     monkeypatch.setattr(analytics, "OUTPUT", tmp_path)
     monkeypatch.setattr(analytics, "verify_target", lambda connection: None)

@@ -1,4 +1,10 @@
-"""Load and reconcile the three approved local snapshots in PostgreSQL."""
+"""Load the initial property, CPIH and postcode snapshots as one atomic unit.
+
+Verified CSV values enter staging with file/row lineage, then SQL promotes them
+into dimensions and transaction facts. Reconciliation runs before commit; an
+exact repeat verifies existing rows rather than inserting the same sales again.
+Large property and postcode files are streamed to keep memory use bounded.
+"""
 
 import csv
 import json
@@ -31,7 +37,12 @@ PROPERTY_TYPES = {
 
 
 def verified_inputs(raw_dir):
-    """Check publisher files and the exact extracted national CSV against the manifest."""
+    """Return the manifest and national postcode path after checking their identity.
+
+    URL, size and checksum checks tie ingestion to the acquired snapshots. The
+    extracted CSV must also remain inside the postcode directory and match its
+    recorded checksum; verifying only its parent ZIP would not establish that.
+    """
     manifest = json.loads((raw_dir / "manifest.json").read_text(encoding="utf-8"))
     for source in SOURCES.values():
         entry = manifest[source.path]
@@ -52,7 +63,12 @@ def verified_inputs(raw_dir):
 
 
 def source_rows(path, fields, *, header=False, validate=None):
-    """Stream raw CSV records and report invalid values by source record number."""
+    """Yield original CSV rows after width, optional header and value checks.
+
+    Validation does not replace source text: staging preserves what arrived.
+    Record numbers exclude a header and identify logical CSV records, allowing
+    a failed load to be traced even when a quoted field contains a newline.
+    """
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream, strict=True)
         if header and next(reader, None) != list(fields):
@@ -69,7 +85,12 @@ def source_rows(path, fields, *, header=False, validate=None):
 
 
 def copy_rows(connection, schema, table, columns, rows):
-    """Bulk stream rows into PostgreSQL and return the count sent via COPY."""
+    """Stream an iterable through PostgreSQL COPY and return the sent row count.
+
+    COPY avoids a separate INSERT round trip per record, and accepting an
+    iterable avoids collecting a national file in memory. SQL identifiers are
+    quoted separately from values; the caller's transaction controls rollback.
+    """
     command = sql.SQL("COPY {} ({}) FROM STDIN").format(
         sql.Identifier(schema, table), sql.SQL(", ").join(map(sql.Identifier, columns))
     )
@@ -84,14 +105,23 @@ def copy_rows(connection, schema, table, columns, rows):
 
 
 def stage(connection, table, fields, file_id, rows):
-    """COPY source values with their original logical row positions."""
+    """COPY raw values with their file ID and one-based source record number.
+
+    This lineage distinguishes the same sale appearing in different snapshots
+    and makes staging-to-fact reconciliation possible without guessing by UUID.
+    """
     columns = ["source_file_id", "source_row_number", *fields]
-    return copy_rows(connection, "staging", table, columns,
-                     ((file_id, number, *row) for number, row in enumerate(rows, 1)))
+    rows_with_lineage = ((file_id, number, *row) for number, row in enumerate(rows, 1))
+    return copy_rows(connection, "staging", table, columns, rows_with_lineage)
 
 
 def select_snapshots(connection, manifest, cpih_release):
-    """Register one coherent initial set, or identify an exact replay."""
+    """Return dataset-to-ID mappings and whether the exact initial set exists.
+
+    A checksum is part of source identity: a revised file at the same path is
+    not an idempotent replay. Partial or different sets fail before COPY so a
+    new release cannot silently mix with already loaded reference data.
+    """
     existing = connection.execute("""
         SELECT dataset, source_key, sha256, source_file_id FROM core.source_file
     """).fetchall()
@@ -115,10 +145,20 @@ def select_snapshots(connection, manifest, cpih_release):
 
 
 def reconcile(connection, ids, monthly):
-    """Measure loaded rows, exact-key joins and price indicators for the selected snapshots."""
-    pp, cpih, post = (ids[key] for key in SOURCES)
+    """Return load metrics, rejecting lost rows or mismatched reference releases.
+
+    Counts check source/staging/fact preservation; exact month and property-type
+    comparisons also catch altered lookup values. Missing postcode matches are
+    reported rather than discarded, while every transaction must match CPIH.
+    The discrete median here is a load diagnostic; reporting views separately
+    calculate the midpoint median used for business analysis.
+    """
+    property_id = ids["PRICE_PAID"]
+    cpih_id = ids["CPIH_L522"]
+    postcode_id = ids["ONSPD"]
     result = {"staging": {}}
-    for table, identifier in (("price_paid", pp), ("cpih", cpih), ("postcode_directory", post)):
+    for table, identifier in (("price_paid", property_id), ("cpih", cpih_id),
+                              ("postcode_directory", postcode_id)):
         query = sql.SQL("SELECT COUNT(*) FROM {} WHERE source_file_id = %s").format(
             sql.Identifier("staging", table)
         )
@@ -126,10 +166,10 @@ def reconcile(connection, ids, monthly):
     result["postcodes"], result["terminated_postcodes"] = connection.execute("""
         SELECT COUNT(*), COUNT(termination_month)
         FROM core.dim_geography WHERE source_file_id = %s
-    """, (post,)).fetchone()
+    """, (postcode_id,)).fetchone()
     saved_months = dict(connection.execute("""
         SELECT month_start, index_value FROM core.dim_inflation WHERE source_file_id = %s
-    """, (cpih,)).fetchall())
+    """, (cpih_id,)).fetchall())
     result["cpih_months"] = len(saved_months)
     result["march_2026_index"] = str(saved_months.get(date(2026, 3, 1)))
     property_types = dict(connection.execute("""
@@ -147,43 +187,55 @@ def reconcile(connection, ids, monthly):
                COUNT(*) FILTER (WHERE ppd_category = 'B' AND price_gbp >= 100000000),
                COUNT(*) FILTER (WHERE geography_source_file_id <> %s)
         FROM core.fact_transactions WHERE source_file_id = %s
-    """, (cpih, post, pp)).fetchone()
+    """, (cpih_id, postcode_id, property_id)).fetchone()
     keys = ("transactions", "matched_postcodes", "missing_postcodes", "unmatched_postcodes",
             "distinct_unmatched_postcodes", "matched_inflation", "median_price", "min_price",
             "max_price", "category_b", "category_b_at_least_100m", "wrong_geography_release")
     result.update(zip(keys, metrics))
-    n = result["transactions"]
-    if (not n or n != result["staging"]["price_paid"] or n != result["matched_inflation"]
+    transaction_count = result["transactions"]
+    if (not transaction_count or transaction_count != result["staging"]["price_paid"]
+            or transaction_count != result["matched_inflation"]
             or result["wrong_geography_release"] or not result["postcodes"]
             or result["postcodes"] != result["staging"]["postcode_directory"]
             or saved_months != monthly or property_types != PROPERTY_TYPES):
         raise ValueError(f"Staging and core reconciliation failed: {result}")
-    result["postcode_match_pct"] = round(100 * result["matched_postcodes"] / n, 6)
-    result["inflation_match_pct"] = round(100 * result["matched_inflation"] / n, 6)
+    result["postcode_match_pct"] = round(100 * result["matched_postcodes"] / transaction_count, 6)
+    result["inflation_match_pct"] = round(100 * result["matched_inflation"] / transaction_count, 6)
     result["property_types"] = len(property_types)
     return result
 
 
 def load(connection, raw_dir=RAW_DIR):
-    """Stage, promote and reconcile one set, using the caller's atomic transaction."""
+    """Return verified load metrics inside the caller's atomic transaction.
+
+    The shared transaction lock serialises ingestion with setup and other loads.
+    Staging, dimensions, facts and source registration commit together only if
+    reconciliation succeeds. Only the small CPIH file is collected in memory.
+    """
     manifest, postcode_path = verified_inputs(raw_dir)
     cpih_fields = ["label", "value"]
     cpih_rows = list(source_rows(raw_dir / CPIH.path, cpih_fields))
     monthly, metadata = monthly_cpih(cpih_rows)
     connection.execute("SELECT pg_advisory_xact_lock(313426899)")
     ids, replay = select_snapshots(connection, manifest, metadata["Release date"])
-    pp, cpih, post = (ids[key] for key in SOURCES)
+    property_id = ids["PRICE_PAID"]
+    cpih_id = ids["CPIH_L522"]
+    postcode_id = ids["ONSPD"]
     derived = Counter()
     sent = {}
     if replay:
         LOG.info("Exact snapshot set already exists. Reconciling without writing rows.")
     else:
-        sent["cpih"] = stage(connection, "cpih", cpih_fields, cpih, cpih_rows)
+        sent["cpih"] = stage(connection, "cpih", cpih_fields, cpih_id, cpih_rows)
         with ZipFile(raw_dir / POSTCODES.path) as archive:
             postcode_cleaner = PostcodeCleaner(geography_lookups(archive))
 
         def validate_postcode(row):
-            """Validate geography and count separately reported lookup exceptions."""
+            """Check one row while counting valid but incomplete lookup details.
+
+            These counters explain source limitations without changing raw rows
+            or rejecting legitimate terminated and legacy-format postcodes.
+            """
             _, _, _, country, region, authority, parts = postcode_cleaner.clean(row)
             derived[country] += 1
             if not parts[0]:
@@ -193,16 +245,22 @@ def load(connection, raw_dir=RAW_DIR):
             if row[7] and not authority:
                 derived["nonblank_unresolved_authority"] += 1
 
-        sent["postcode_directory"] = stage(connection, "postcode_directory", POSTCODE_FIELDS, post, source_rows(
+        validated_postcodes = source_rows(
             postcode_path, POSTCODE_FIELDS, header=True, validate=validate_postcode
-        ))
-        sent["price_paid"] = stage(connection, "price_paid", PROPERTY_FIELDS, pp, source_rows(
+        )
+        sent["postcode_directory"] = stage(
+            connection, "postcode_directory", POSTCODE_FIELDS, postcode_id, validated_postcodes
+        )
+        validated_properties = source_rows(
             raw_dir / PROPERTY_2025.path, PROPERTY_FIELDS, validate=property_values
-        ))
+        )
+        sent["price_paid"] = stage(
+            connection, "price_paid", PROPERTY_FIELDS, property_id, validated_properties
+        )
         LOG.info("Promoting the postcode lookup")
-        connection.execute((ROOT / "sql/dml/promote_geography.sql").read_text(encoding="utf-8"), (post,))
+        connection.execute((ROOT / "sql/dml/promote_geography.sql").read_text(encoding="utf-8"), (postcode_id,))
         copy_rows(connection, "core", "dim_inflation", ("source_file_id", "month_start", "index_value"),
-                  ((cpih, period, value) for period, value in sorted(monthly.items())))
+                  ((cpih_id, period, value) for period, value in sorted(monthly.items())))
         with connection.cursor() as cursor:
             cursor.executemany("""
                 INSERT INTO core.dim_property_type (property_type_code, property_type_name)
@@ -210,7 +268,7 @@ def load(connection, raw_dir=RAW_DIR):
             """, list(PROPERTY_TYPES.items()))
         LOG.info("Joining and promoting property transactions")
         connection.execute((ROOT / "sql/dml/promote_transactions.sql").read_text(encoding="utf-8"),
-                           {"property_id": pp, "postcode_id": post, "cpih_id": cpih})
+                           {"property_id": property_id, "postcode_id": postcode_id, "cpih_id": cpih_id})
     LOG.info("Reconciling staging and core before commit")
     result = reconcile(connection, ids, monthly)
     if sent and result["staging"] != sent:
@@ -225,7 +283,12 @@ def load(connection, raw_dir=RAW_DIR):
 
 
 def main():
-    """Run the initial ingest and print measured results only after commit."""
+    """Run initial ingestion and print metrics only after a successful commit.
+
+    The connection context rolls back staging, core and registry writes together
+    on an error. Database errors log SQLSTATE and constraint names rather than
+    connection credentials.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     started = perf_counter()
     try:

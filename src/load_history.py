@@ -1,4 +1,10 @@
-"""Load approved Price Paid snapshots one reporting year per transaction."""
+"""Extend the initial load with checksum-approved historical reporting years.
+
+A year may consist of one whole file or two split files. Each complete bundle
+is staged, promoted and reconciled in one transaction, so a failed split cannot
+leave half a year loaded. JSON receipts record committed, verified and failed
+attempts outside the database without changing the frozen profiling evidence.
+"""
 
 import argparse
 import csv
@@ -26,7 +32,11 @@ BYTES_PER_ROW = 520
 
 
 def checked_inputs():
-    """Verify the frozen selection, each manifest checksum and the profiling evidence."""
+    """Return inputs by year, source profiles and the verified acquisition manifest.
+
+    Profiling and loading must select identical checksums; otherwise matching
+    totals could misleadingly compare different revisions of the same filename.
+    """
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     evidence = json.loads((OUTPUT / "profile.json").read_text(encoding="utf-8"))
     sources, manifest = selected_inputs(plan)
@@ -40,7 +50,11 @@ def checked_inputs():
 
 
 def check_storage(connection, pending_rows):
-    """Check the PostgreSQL volume, reserving room for indexes, WAL and temporary work."""
+    """Return free bytes, or reject a load without the estimated storage headroom.
+
+    The estimate includes a fixed reserve plus per-row space because staging,
+    facts, indexes, write-ahead logs and sorting can coexist during a load.
+    """
     directory, = connection.execute("SELECT current_setting('data_directory')").fetchone()
     path = Path(directory)
     # The PostgreSQL service directory itself can be inaccessible to the client user.
@@ -52,7 +66,11 @@ def check_storage(connection, pending_rows):
 
 
 def registry(connection):
-    """Read source identities without relying on environment-specific numeric IDs."""
+    """Map (dataset, path, checksum) identities to this database's source IDs.
+
+    Numeric IDs can differ between installations; source identity must remain
+    tied to the publisher snapshot rather than an incidental sequence value.
+    """
     rows = connection.execute("""
         SELECT dataset, source_key, sha256, source_file_id
         FROM core.source_file
@@ -61,7 +79,12 @@ def registry(connection):
 
 
 def reference_ids(connection, known, manifest):
-    """Verify and reuse the already loaded geography and CPIH snapshots."""
+    """Return geography/CPIH IDs after independently checking their source counts.
+
+    Historical years reuse one pinned pair of lookup releases for comparable
+    joins. Fresh source measurements allow later approved releases to contain
+    more rows, while the project's March 2026 CPIH reference stays fixed.
+    """
     geo = known["ONSPD", POSTCODES.path, manifest[POSTCODES.path]["sha256"]]
     cpih = known["CPIH_L522", CPIH.path, manifest[CPIH.path]["sha256"]]
     monthly, _ = monthly_cpih(source_rows(verified_file(CPIH, manifest), ["label", "value"]))
@@ -91,9 +114,15 @@ def reference_ids(connection, known, manifest):
 
 
 def check_registry(known, inputs, manifest):
-    """Reject snapshots outside the approved one-bundle-per-year selection."""
-    allowed = {("PRICE_PAID", source.path, entry["sha256"])
-               for year in inputs.values() for source, _, entry in year}
+    """Reject unapproved snapshots and require the already loaded 2025 baseline.
+
+    A whole-year file and its split equivalents must not both enter the source
+    selection, because both would count the same reporting year again.
+    """
+    allowed = set()
+    for year_inputs in inputs.values():
+        for source, _, entry in year_inputs:
+            allowed.add(("PRICE_PAID", source.path, entry["sha256"]))
     allowed.update((kind, source.path, manifest[source.path]["sha256"])
                    for kind, source in (("ONSPD", POSTCODES), ("CPIH_L522", CPIH)))
     if known.keys() - allowed:
@@ -103,7 +132,12 @@ def check_registry(known, inputs, manifest):
 
 
 def compare_metrics(actual, expected, file_counts):
-    """Require measured database totals to match independently profiled source totals."""
+    """Reject differences between loaded metrics and independent source profiles.
+
+    Year totals alone can hide a missing split balanced by extra rows elsewhere.
+    file_counts therefore also compares source, staging and fact counts for each
+    selected file. Lookup IDs are checked as well as successful join counts.
+    """
     counts = expected["counts"]
     comparison = {
         "source_rows": counts["rows"], "staging_rows": counts["rows"],
@@ -114,16 +148,25 @@ def compare_metrics(actual, expected, file_counts):
         "min_date": expected["min_date"], "max_date": expected["max_date"],
         "min_price": expected["min_price"], "max_price": expected["max_price"],
     }
-    differences = {key: (value, actual.get(key)) for key, value in comparison.items()
-                   if actual.get(key) != value}
-    if differences or any(staged != expected_rows or facts != expected_rows
-                          for expected_rows, staged, facts in file_counts):
+    differences = {}
+    for key, expected_value in comparison.items():
+        actual_value = actual.get(key)
+        if actual_value != expected_value:
+            differences[key] = (expected_value, actual_value)
+    if differences or any(
+        staged != expected_rows or facts != expected_rows
+        for expected_rows, staged, facts in file_counts
+    ):
         raise ValueError(f"Year reconciliation failed. Expected and actual: {differences}; "
                          f"per-file (source, staging, facts): {file_counts}")
 
 
 def measure_year(connection, ids, geo, cpih, expected, expected_files):
-    """Reconcile source, staging, facts and lookup release keys before committing."""
+    """Return metrics for source IDs after checking year and per-file reconciliation.
+
+    geo and cpih identify the approved lookup releases. Missing groups count as
+    zero so a completely absent split cannot disappear from the comparison.
+    """
     stage_counts = dict(connection.execute("""
         SELECT source_file_id, COUNT(*) FROM staging.price_paid
         WHERE source_file_id = ANY(%s) GROUP BY source_file_id
@@ -149,14 +192,21 @@ def measure_year(connection, ids, geo, cpih, expected, expected_files):
                        max_date=max(row[10] for row in facts).isoformat(),
                        min_price=min(row[11] for row in facts), max_price=max(row[12] for row in facts))
     fact_counts = {row[0]: row[1] for row in facts}
-    per_file = [(count, stage_counts.get(i, 0), fact_counts.get(i, 0))
-                for i, count in zip(ids, expected_files)]
+    per_file = []
+    for identifier, expected_count in zip(ids, expected_files):
+        per_file.append((expected_count, stage_counts.get(identifier, 0),
+                         fact_counts.get(identifier, 0)))
     compare_metrics(metrics, expected, per_file)
     return metrics
 
 
 def year_load(connection, year, inputs, expected, file_evidence, geo, cpih, *, verify=False, tune=False):
-    """Write an entire year atomically, or validate an already committed year."""
+    """Return (metrics, source IDs, replay) within the caller's year transaction.
+
+    Both split files must already exist or both be absent. Replays reconcile
+    without copying, and 2025 is verification-only to preserve the initial load.
+    Optional tuning is transaction-local, so it cannot alter later sessions.
+    """
     connection.execute("SELECT pg_advisory_xact_lock(313426899)")
     known = registry(connection)
     keys = [("PRICE_PAID", source.path, entry["sha256"]) for source, _, entry in inputs]
@@ -198,7 +248,12 @@ def year_load(connection, year, inputs, expected, file_evidence, geo, cpih, *, v
 
 
 def run_year(connection, year, inputs, evidence, geo, cpih, *, verify=False, tune=False):
-    """Commit or roll back one year and persist its outcome outside the database."""
+    """Return a year's result and write a receipt after its transaction finishes.
+
+    Failure receipts survive rollback for diagnosis. Success receipts are only
+    written after commit, so a receipt cannot claim an uncommitted load succeeded.
+    Earlier years remain committed if a later year's independent transaction fails.
+    """
     started = perf_counter()
     files = [path.name for _, path, _ in inputs]
     try:
@@ -225,16 +280,28 @@ def run_year(connection, year, inputs, evidence, geo, cpih, *, verify=False, tun
 
 
 def requested_years(args):
-    """Resolve one inclusive CLI selection within the approved reporting window."""
-    start, end = ((START_YEAR, END_YEAR) if args.all else
-                  (args.year, args.year) if args.year is not None else args.years)
+    """Return inclusive years from the CLI's all, single-year or range selection.
+
+    Rejecting reversed or out-of-window ranges prevents silently loading a
+    different period from the frozen historical plan.
+    """
+    if args.all:
+        start, end = START_YEAR, END_YEAR
+    elif args.year is not None:
+        start = end = args.year
+    else:
+        start, end = args.years
     if not START_YEAR <= start <= end <= END_YEAR:
         raise ValueError("Choose years in ascending order within 1995–2025")
     return list(range(start, end + 1))
 
 
 def main():
-    """Run the selected ingestion years or repeat their read-only reconciliation."""
+    """Preflight selected years, then load or verify each with its own transaction.
+
+    Autocommit keeps preflight queries outside the explicit year transactions.
+    This makes each year the recovery boundary while preserving completed work.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--year", type=int)
@@ -256,16 +323,23 @@ def main():
             known = registry(connection)
             check_registry(known, inputs, manifest)
             geo, cpih = reference_ids(connection, known, manifest)
-            pending = sum(evidence["years"][str(year)]["counts"]["rows"] for year in years
-                          if not args.verify and not all(
-                              ("PRICE_PAID", source.path, entry["sha256"]) in known
-                              for source, _, entry in inputs[year]))
+            pending = 0
+            if not args.verify:
+                for year in years:
+                    already_loaded = all(
+                        ("PRICE_PAID", source.path, entry["sha256"]) in known
+                        for source, _, entry in inputs[year]
+                    )
+                    if not already_loaded:
+                        pending += evidence["years"][str(year)]["counts"]["rows"]
             before, = connection.execute("SELECT pg_database_size(current_database())").fetchone()
             LOG.info("Preflight: %s database bytes, %s free bytes, %s pending rows",
                      f"{before:,}", f"{check_storage(connection, pending):,}", f"{pending:,}")
-            results = [run_year(connection, year, inputs[year], evidence, geo, cpih,
-                                verify=args.verify, tune=args.tune)
-                       for year in years]
+            results = []
+            for year in years:
+                result = run_year(connection, year, inputs[year], evidence, geo, cpih,
+                                  verify=args.verify, tune=args.tune)
+                results.append(result)
             after, = connection.execute("SELECT pg_database_size(current_database())").fetchone()
         write_json(RECEIPTS / f"run-{years[0]}-{years[-1]}{'-verify' if args.verify else ''}.json", {
             "before_bytes": before, "after_bytes": after,

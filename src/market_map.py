@@ -1,4 +1,8 @@
-"""Regional sale-price maps and short-term trend projections."""
+"""Map regional medians with the same populations and release as the dashboard.
+
+Recorded prices and projected prices carry separate labels because projections
+extend a historical trend rather than describe transactions that have happened.
+"""
 
 import json
 
@@ -19,7 +23,11 @@ COUNTRY_SOURCE = "https://www.data.gov.uk/dataset/8580e329-83c9-4646-bf93-d0411f
 
 @st.cache_data(max_entries=64)
 def priciest_postcode(year, release_signature):
-    """Read the highest eligible median for one observed year."""
+    """Cache a costly ranking by year and release so a new release invalidates it.
+
+    ``release_signature`` is intentionally part of Streamlit's cache key even
+    though the SQL function only needs the year.
+    """
     with connect_dashboard() as connection:
         connection.execute("SET TRANSACTION READ ONLY")
         connection.execute("SET LOCAL statement_timeout = '20s'")
@@ -28,7 +36,10 @@ def priciest_postcode(year, release_signature):
 
 @st.cache_data(max_entries=64)
 def quarterly_sales(year, release_signature):
-    """Read all four quarters together so switching quarters reuses the result."""
+    """Cache all quarters together so changing quarters avoids another fact scan.
+
+    The release signature also keeps cached counts separate across releases.
+    """
     with connect_dashboard() as connection:
         connection.execute("SET TRANSACTION READ ONLY")
         connection.execute("SET LOCAL statement_timeout = '60s'")
@@ -36,7 +47,7 @@ def quarterly_sales(year, release_signature):
 
 
 def show_sales_volume(rows, year, last_year, release_signature):
-    """Show the region with the most recorded transactions in the selected period."""
+    """Use recorded counts only; the price trend does not predict sales volume."""
     st.subheader("Regional sales volume")
     if year > last_year:
         st.info("Sales volume is available for recorded years through " + str(last_year) + ".")
@@ -63,13 +74,18 @@ def show_sales_volume(rows, year, last_year, release_signature):
         st.info(f"No regional sales were recorded in {label}.")
         return
     highest = max(sales for _, sales in counts)
+    # Report every tied leader, rather than whichever happened to sort first.
     leaders = ", ".join(sorted(region for region, sales in counts if sales == highest))
     st.metric("Most sales", leaders)
     st.caption(f"{highest:,} recorded Category A sales · {label}")
 
 
 def regional_series(rows):
-    """Join observed regional sales to their preceding year and extend recent trends."""
+    """Extend each region's five-year compound median growth for three years.
+
+    Use Category A groups with enough sales, then match each observation to the
+    preceding calendar year. A missing year leaves annual growth unavailable.
+    """
     observed = pd.DataFrame(rows)
     observed = observed.loc[
         observed["population"].eq("A")
@@ -77,11 +93,13 @@ def regional_series(rows):
         & observed["transaction_count"].ge(LOW_VOLUME),
         ["group_key", "group_name", "sale_year", "median_nominal_gbp"],
     ].rename(columns={"median_nominal_gbp": PRICE})
+    # The source's Wales region placeholder maps to the Wales country boundary.
     observed["group_key"] = observed["group_key"].replace({"W99999999": "W92000004"})
     observed[PRICE] = observed[PRICE].astype(float)
     last_year = int(observed["sale_year"].max())
     observed["Series"] = "Recorded"
 
+    # Require both exact endpoints; do not silently shorten the five-year window.
     base = observed[observed["sale_year"].eq(last_year)].merge(
         observed.loc[observed["sale_year"].eq(last_year - 5), ["group_key", PRICE]],
         on="group_key", suffixes=("", "_start"), validate="one_to_one",
@@ -93,6 +111,7 @@ def regional_series(rows):
         for step in range(1, 4)
     ]
     series = pd.concat([observed, *projected], ignore_index=True)
+    # Shift the year key before joining, so gaps cannot compare nonadjacent years.
     prior = series[["group_key", "sale_year", PRICE]].assign(sale_year=lambda data: data["sale_year"] + 1)
     series = series.merge(prior, on=["group_key", "sale_year"], how="left",
                           suffixes=("", "_prior"), validate="one_to_one")
@@ -101,7 +120,7 @@ def regional_series(rows):
 
 
 def show(rows, release_signature):
-    """Render the selected year using a consistent map scale across the release."""
+    """Keep one colour scale across years so a slider move preserves comparisons."""
     st.header("Housing market map")
     st.caption("England and Wales · Category A sales · nominal prices")
     series, last_year = regional_series(rows)
@@ -127,6 +146,7 @@ def show(rows, release_signature):
         title=f"{year} • {'Projection' if projected else 'Recorded sales'}",
     )
     if selected[measure].isna().all():
+        # The first observed year has no prior year; show a neutral map, not 0%.
         figure.update_traces(z=[0] * len(selected), showscale=False,
                              colorscale=[[0, "#d7dce2"], [1, "#d7dce2"]],
                              coloraxis=None, hovertemplate="%{hovertext}<extra>No prior year</extra>")
@@ -177,7 +197,7 @@ def show(rows, release_signature):
 
 
 def main():
-    """Install the postcode rankings and quarterly regional counts."""
+    """Verify the local target before installing limited-access map queries."""
     with connect() as connection:
         verify_target(connection)
         connection.execute((ROOT / "sql/ddl/market_map.sql").read_text(encoding="utf-8"))

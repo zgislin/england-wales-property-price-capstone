@@ -1,8 +1,15 @@
+# Acquisition: stream HTTP files and prevent concurrent manifest updates.
 requests>=2.32,<3
 filelock>=3.16,<4
+
+# Validation: run small fixture tests and optional live database/UI checks.
 pytest>=8,<10
+
+# PostgreSQL access and local configuration. Real secrets stay in ignored files.
 psycopg[binary]>=3.2,<4
 python-dotenv>=1,<2
+
+# Data presentation. Major-version bounds keep the APIs used by the app compatible.
 streamlit>=1.40,<2
 plotly>=5.24,<7
 pandas>=2.2,<3

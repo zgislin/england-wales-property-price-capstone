@@ -1,4 +1,9 @@
-"""Install and read recorded home sales for full postcodes."""
+"""Read homes through narrow database functions instead of exposing raw tables.
+
+Postcode searches return distinct address identities; sale history keeps each
+recorded transaction. Keeping those grains separate avoids listing a home once
+for every time it sold.
+"""
 
 import re
 from math import exp, expm1, log
@@ -13,13 +18,73 @@ from . import postcode_analysis
 
 
 def full_postcode(value):
-    """Return the compact key for a full postcode, if valid."""
+    """Require a complete postcode so a sale-history lookup stays narrowly scoped."""
     key = postcode_analysis.normalize(value)
     return key if re.fullmatch(r"GIR0AA|[A-Z]{1,2}[0-9][A-Z0-9]?[0-9][A-Z]{2}", key) else ""
 
 
+def search_postcode(value):
+    """Require a digit to avoid a broad area search such as ``LS``.
+
+    This is a literal prefix: ``LS1`` also finds ``LS10`` through ``LS19``.
+    District-only filtering is an explicit, separate choice in ``search_homes``.
+    """
+    key = postcode_analysis.normalize(value)
+    return key if re.fullmatch(r"GIR0A{0,2}|[A-Z]{1,2}[0-9][A-Z0-9]?(?:[0-9][A-Z]{0,2})?", key) else ""
+
+
+def search_homes(prefix, population, after=None, limit=50, exact_district=False):
+    """Return at most limit + 1 distinct addresses, ordered by their full identity.
+
+    Display the first ``limit`` rows and use their final
+    ``(postcode, house, unit, street)`` tuple as the next page's ``after`` cursor.
+    The extra row indicates that another page is available. This keyset cursor
+    avoids increasingly expensive OFFSET scans and keeps flats distinct.
+    """
+    key = search_postcode(prefix)
+    if not key or population not in {"A", "ALL"}:
+        return []
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ValueError("Home search page size must be between 1 and 100.")
+    if not isinstance(exact_district, bool):
+        raise ValueError("Exact district selection must be true or false.")
+    cursor_key = (None, "", "", "")
+    if after is not None:
+        # Validate the shape first, so subsequent postcode checks only see strings.
+        if (not isinstance(after, (tuple, list)) or len(after) != 4
+                or any(not isinstance(value, str) for value in after)):
+            raise ValueError("The home search page cursor does not match this postcode search.")
+        full_key = full_postcode(key)
+        matching_postcode = full_postcode(after[0]) == after[0] and after[0].startswith(key)
+        if full_key:
+            matching_scope = after[0] == key
+        else:
+            matching_scope = not exact_district or len(after[0]) == len(key) + 3
+        if not matching_postcode or not matching_scope:
+            raise ValueError("The home search page cursor does not match this postcode search.")
+        cursor_key = tuple(after)
+    try:
+        with connect_dashboard() as connection, connection.cursor(row_factory=dict_row) as cursor:
+            # These UI requests only read; a short timeout bounds interactive waits.
+            cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute("SET LOCAL statement_timeout = '5s'")
+            cursor.execute("SELECT * FROM analytics.search_homes(%s, %s, %s, %s, %s, %s, %s, %s)",
+                           (key, population, *cursor_key, limit + 1, exact_district))
+            return cursor.fetchall()
+    except psycopg.errors.UndefinedFunction as error:
+        raise DashboardDataError(
+            "The home address search needs local setup. Run python -m src.property_sales."
+        ) from error
+    except (ConfigurationError, psycopg.Error, OSError) as error:
+        raise DashboardDataError("The home address search is temporarily unavailable.") from error
+
+
 def sales(key, population):
-    """Read the address and sale fields for one indexed postcode."""
+    """Read one indexed postcode, then let the caller select one address's history.
+
+    The database function exposes only the address/date/price fields needed by
+    the dashboard, without granting access to the source staging table.
+    """
     try:
         with connect_dashboard() as connection, connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
@@ -35,10 +100,15 @@ def sales(key, population):
 
 
 def project_price(signature, key, population, last_sale, target_year):
-    """Apply the fitted local annual growth rate to the home's last sale price."""
+    """Apply a local median trend to the last sale; this is a projection.
+
+    Fit log medians so the slope represents compound annual growth. Try the
+    smallest geography first, widening only when its recent evidence is too thin.
+    """
     last_year = postcode_analysis.LAST_YEAR
     first_year = last_year - 9
     sale_year = last_sale["sale_date"].year
+    # Avoid extending a recent ten-year trend from a much older individual sale.
     if sale_year < first_year:
         return None
 
@@ -58,6 +128,7 @@ def project_price(signature, key, population, last_sale, target_year):
             and row["median_nominal_gbp"] is not None
             and row["median_nominal_gbp"] > 0
         ]
+        # Five eligible years and a recent endpoint make a sparse fit less fragile.
         if len(samples) >= 5:
             years, log_prices = zip(*samples)
             if max(years) < last_year - 1:
@@ -73,7 +144,7 @@ def project_price(signature, key, population, last_sale, target_year):
 
 
 def main():
-    """Install the postcode-scoped lookup without granting direct table access."""
+    """Verify the target before installing the narrowly scoped reader functions."""
     try:
         with connect() as connection:
             verify_target(connection)

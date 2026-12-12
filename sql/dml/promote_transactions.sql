@@ -1,3 +1,7 @@
+-- Inputs: property_id, postcode_id and cpih_id are verified snapshot IDs.
+-- Promote every source position once, preserving the original postcode for audit.
+-- LEFT JOIN keeps missing/unmatched references instead of silently dropping sales.
+-- Snapshot + postcode/month dimension keys ensure neither join multiplies rows.
 WITH source_rows AS (
     SELECT p.*,
            LEFT(transfer_date, 10)::DATE AS sale_date,

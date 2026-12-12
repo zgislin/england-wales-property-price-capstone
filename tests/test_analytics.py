@@ -1,4 +1,8 @@
-"""Check snapshot selection and exercise production SQL on temporary fixtures."""
+"""Protect snapshot approval and reporting arithmetic with focused fixtures.
+
+Source-selection checks run offline. Opt-in PostgreSQL tests use temporary views
+and tables to exercise the production SQL's population, median and growth rules.
+"""
 
 import os
 from decimal import Decimal
@@ -14,6 +18,7 @@ LIVE = pytest.mark.skipif(os.getenv("CAPSTONE_TEST_DB") != "1", reason="requires
 
 
 def test_snapshot_approval_pins_checksum():
+    """Select the profiled checksum when multiple revisions share a source path."""
     manifest = {PROPERTY_2025.path: {"sha256": "approved"}}
     registry = {("PRICE_PAID", PROPERTY_2025.path, "approved"): 1,
                 ("PRICE_PAID", PROPERTY_2025.path, "revision"): 99}
@@ -21,6 +26,7 @@ def test_snapshot_approval_pins_checksum():
 
 
 def test_provisional_admission_requires_balanced_staging_and_fact_counts():
+    """Admit a current-year file only after its staged and promoted counts reconcile."""
     connection = Mock()
     registry_result, reconciliation = Mock(), Mock()
     registry_result.fetchall.return_value = [(99,)]
@@ -35,6 +41,7 @@ def test_provisional_admission_requires_balanced_staging_and_fact_counts():
 
 @LIVE
 def test_live_snapshot_bundles_exclude_partial_and_overlapping_years():
+    """Count one whole file or a complete split pair, excluding ambiguous bundles."""
     with connect() as connection:
         verify_target(connection)
         connection.execute("CREATE TEMP TABLE slots (source_file_id BIGINT, sale_year INTEGER, slot INTEGER)")
@@ -55,6 +62,7 @@ def test_live_snapshot_bundles_exclude_partial_and_overlapping_years():
 
 @LIVE
 def test_live_inflation_uses_exact_decimal_and_guards_bad_values():
+    """Verify reference/sale CPIH arithmetic and undefined-value guards in real SQL."""
     with connect() as connection:
         verify_target(connection)
         verify_catalog(connection)
@@ -74,6 +82,7 @@ def test_live_inflation_uses_exact_decimal_and_guards_bad_values():
 
 @LIVE
 def test_live_annual_aggregation_and_category_populations():
+    """Keep A and ALL populations distinct and retain exact even-count midpoint medians."""
     with connect() as connection:
         verify_target(connection)
         connection.execute("""
@@ -104,6 +113,7 @@ def test_live_annual_aggregation_and_category_populations():
 
 @LIVE
 def test_live_yoy_requires_consecutive_complete_years():
+    """Suppress gap/provisional growth while carrying low-volume comparison warnings."""
     with connect() as connection:
         verify_target(connection)
         connection.execute("""

@@ -1,5 +1,9 @@
 -- Independent endpoint median check with price frequencies and integer ranks.
 -- Read the middle positions directly instead of calling PERCENTILE_CONT.
+-- Input is the approved transaction view; output is one median per endpoint,
+-- population and price basis. Excluding NULL amounts matches median semantics.
+-- Frequencies reduce repeated prices to one row without changing either middle
+-- position. Averaging the two integer positions handles both odd/even counts.
 WITH frequencies AS (
     SELECT p.sale_year, pop.population, measure.metric, measure.amount, COUNT(*) AS frequency
     FROM analytics.vw_property_transactions AS p

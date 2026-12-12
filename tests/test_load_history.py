@@ -1,4 +1,8 @@
-"""Offline tests for the historical transaction orchestration and validation."""
+"""Check historical selection, reconciliation and year-level recovery boundaries.
+
+Synthetic files and mocked connections exercise orchestration offline. The
+opt-in PostgreSQL test checks real COPY rollback using only a temporary table.
+"""
 
 from argparse import Namespace
 from contextlib import contextmanager
@@ -21,7 +25,11 @@ from src.profile import POSTCODE_MEMBER, month_span
 
 @pytest.fixture
 def reference_inputs(tmp_path, monkeypatch):
-    """Use a later CPIH release and a small independent postcode snapshot."""
+    """Provide verified synthetic sources whose counts differ from earlier releases.
+
+    A later CPIH month and two postcode rows ensure validation measures the
+    pinned source rather than assuming the original full dataset's row counts.
+    """
     cpih = tmp_path / "cpih.csv"
     labels = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
     periods = list(month_span(date(1995, 1, 1), date(2026, 4, 1)))
@@ -45,6 +53,7 @@ def reference_inputs(tmp_path, monkeypatch):
 
 
 def test_reference_counts_follow_verified_fresh_sources(reference_inputs):
+    """Reuse lookup IDs only after checking this release's independently measured sizes."""
     known, manifest, monthly_count, verify = reference_inputs
     connection = Mock()
     connection.execute.return_value.fetchone.return_value = (2, monthly_count, Decimal("140.8"), 5)
@@ -56,6 +65,7 @@ def test_reference_counts_follow_verified_fresh_sources(reference_inputs):
 @pytest.mark.parametrize("mismatch", [(1, 376, "140.8", 5), (2, 375, "140.8", 5),
                                       (2, 376, "140.9", 5), (2, 376, "140.8", 4)])
 def test_reference_counts_reject_missing_or_changed_dimension_rows(reference_inputs, mismatch):
+    """Reject missing lookup rows, a changed reference index or missing property types."""
     known, manifest, _, _ = reference_inputs
     connection = Mock()
     connection.execute.return_value.fetchone.return_value = mismatch
@@ -64,6 +74,7 @@ def test_reference_counts_reject_missing_or_changed_dimension_rows(reference_inp
 
 
 def test_requests_select_inclusive_approved_years():
+    """Include both requested endpoints and exclude unapproved reporting years."""
     args = Namespace(all=False, year=None, years=[1995, 1997])
     assert history.requested_years(args) == [1995, 1996, 1997]
     args.years = [2025, 2026]
@@ -72,6 +83,7 @@ def test_requests_select_inclusive_approved_years():
 
 
 def test_reconciliation_detects_wrong_lookup_or_split_count():
+    """Reject balanced year totals that hide a bad split or wrong lookup release."""
     profile = {"counts": {"rows": 2, "matched_postcode": 1, "missing_postcode": 1,
                           "matched_inflation": 2},
                "categories": {"A": 1, "B": 1}, "min_date": "1995-01-01", "max_date": "1995-12-31",
@@ -88,10 +100,12 @@ def test_reconciliation_detects_wrong_lookup_or_split_count():
 
 
 def test_atomic_year_rollback_and_recovery(monkeypatch, tmp_path):
+    """Leave no success receipt on failure, then allow a complete retry and replay."""
     outcomes = []
 
     @contextmanager
     def transaction():
+        """Model the commit/rollback boundary around an entire reporting year."""
         try:
             yield
         except ValueError:
@@ -118,6 +132,7 @@ def test_atomic_year_rollback_and_recovery(monkeypatch, tmp_path):
 
 
 def test_partial_split_is_rejected_before_copy(monkeypatch):
+    """Prevent a half-registered split bundle from silently becoming a partial year."""
     connection = Mock()
     parts = [Mock(path=f"price_paid/pp-1995-part{i}.csv") for i in (1, 2)]
     inputs = [(part, Path(f"p{i}.csv"), {"sha256": str(i)}) for i, part in enumerate(parts, 1)]
@@ -130,6 +145,7 @@ def test_partial_split_is_rejected_before_copy(monkeypatch):
 
 
 def test_original_2025_is_verification_only(monkeypatch):
+    """Preserve the initial 2025 load by reconciling it without a second COPY."""
     connection = Mock()
     item = Mock(path="price_paid/pp-2025.csv")
     inputs = [(item, Path("pp-2025.csv"), {"sha256": "snapshot"})]
@@ -151,7 +167,11 @@ def test_original_2025_is_verification_only(monkeypatch):
 
 @pytest.mark.skipif(os.getenv("CAPSTONE_TEST_DB") != "1", reason="requires the dedicated local database")
 def test_live_copy_failure_rolls_back_only_its_transaction():
-    """Prove PostgreSQL rollback and retry with a connection-local temporary table."""
+    """Prove a failed COPY rolls back its whole batch while preserving prior commits.
+
+    The fixture is connection-local and disappears on disconnect. Retrying a
+    corrected batch demonstrates the same recovery boundary used by year loads.
+    """
     with connect() as connection:
         connection.autocommit = True
         verify_target(connection)

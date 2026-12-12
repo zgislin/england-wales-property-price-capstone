@@ -1,4 +1,10 @@
-"""Plan, acquire and profile a pinned set of complete property reporting years."""
+"""Plan, acquire and profile a pinned set of complete property reporting years.
+
+The assess operation records a complete 1995–2025 source selection, publisher
+sizes and storage checks. Later operations reuse that plan and verify checksums
+so historical results remain tied to the original 2025 snapshot and selected
+files. Assess reads database/storage metadata; download alone transfers data.
+"""
 
 import argparse
 import csv
@@ -22,11 +28,16 @@ LOG = logging.getLogger(__name__)
 OUTPUT = RAW_DIR.parent / "historical"
 PLAN = OUTPUT / "selection.json"
 START_YEAR, END_YEAR = 1995, 2025
+# Duplicate-key profiling needs scratch files as well as the downloaded CSVs.
 SCRATCH_AND_RESERVE_BYTES = 8 * 1024**3
 
 
 def write_json(path, result):
-    """Publish a completed report atomically."""
+    """Write a result dictionary at path using an atomic JSON replacement.
+
+    A temporary sibling prevents interrupted writes from leaving a partial plan
+    or report that the next operation could mistake for completed evidence.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.part")
     temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -34,12 +45,21 @@ def write_json(path, result):
 
 
 def read_manifest(raw_dir):
-    """Read the downloader's local manifest."""
+    """Return the downloader's provenance dictionary from raw_dir/manifest.json.
+
+    Reading the current file lets a following profiler see each newly completed
+    download, which is recorded by an atomic manifest replacement.
+    """
     return json.loads((raw_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
 def validate_selection(sources):
-    """Require exactly one whole file or one complete split pair for each reporting year."""
+    """Validate a Source sequence covering exactly 1995–2025; return nothing.
+
+    Each year must have one whole file or both split parts from a known host.
+    Mixing those forms would double-count sales; missing parts would omit sales.
+    The 2025 source must also retain the established snapshot URL.
+    """
     by_year = {}
     for source in sources:
         if not re.fullmatch(r"\d{4}", source.release):
@@ -63,8 +83,13 @@ def validate_selection(sources):
 
 
 def publisher_size(source):
-    """Get transfer size and header metadata without downloading the payload."""
+    """Return a Source's positive publisher byte size using a retried HEAD request.
+
+    Planning storage from headers avoids downloading large files merely to learn
+    their size. Identity encoding makes Content-Length describe the saved bytes.
+    """
     def head():
+        """Read Content-Length and fail if it cannot support a storage estimate."""
         with requests.head(source.url, timeout=TIMEOUT, allow_redirects=True,
                            headers={"Accept-Encoding": "identity"}) as response:
             response.raise_for_status()
@@ -76,7 +101,12 @@ def publisher_size(source):
 
 
 def assess():
-    """Select the official files, measure resources and save a download plan."""
+    """Save and print the source/storage plan, raising if workspace space is short.
+
+    Read official listings, the existing manifest and database size metadata.
+    The plan pins 2025's checksum and budgets pending downloads plus scratch
+    space, allowing later download/profile operations to reuse this decision.
+    """
     from .database import connect, verify_target
 
     with requests.Session() as session:
@@ -87,7 +117,9 @@ def assess():
     existing = [source.path for source in sources if (RAW_DIR / source.path).exists()]
     missing = [source for source in sources if source.path not in existing]
     with ThreadPoolExecutor(max_workers=8) as pool:
-        sizes = dict(zip((source.path for source in missing), pool.map(publisher_size, missing)))
+        sizes = {}
+        for source, size in zip(missing, pool.map(publisher_size, missing)):
+            sizes[source.path] = size
     raw_bytes = sum(item.stat().st_size for item in RAW_DIR.rglob("*") if item.is_file())
     with connect() as connection:
         verify_target(connection)
@@ -118,7 +150,11 @@ def assess():
 
 
 def selected_inputs(plan):
-    """Load the pinned source list and ensure the 2025 snapshot identity stayed fixed."""
+    """Return validated Sources and the manifest for a previously recorded plan.
+
+    Reject a changed 2025 checksum so the historical comparison cannot quietly
+    switch the initial snapshot after planning.
+    """
     sources = [Source(**source) for source in plan["sources"]]
     validate_selection(sources)
     manifest = read_manifest(RAW_DIR)
@@ -128,7 +164,11 @@ def selected_inputs(plan):
 
 
 def verified_file(source, manifest):
-    """Confirm one local file matches the original URL, size and checksum."""
+    """Return a Source's local path after matching its URL, size and SHA-256.
+
+    This connects profiling evidence to the exact published bytes recorded by
+    acquisition, rather than trusting a familiar filename alone.
+    """
     entry = manifest[source.path]
     path = RAW_DIR / source.path
     if (entry["source_url"] != source.url or path.stat().st_size != entry["size_bytes"]
@@ -138,7 +178,11 @@ def verified_file(source, manifest):
 
 
 def download(plan):
-    """Download only pending historical property CSVs, preserving any existing files."""
+    """Acquire pending plan files and write a download/replay resource report.
+
+    Verify existing files first and preserve them on mismatch. Recheck disk space
+    because available storage may have changed since the plan was created.
+    """
     sources, manifest = selected_inputs(plan)
     pending = []
     for source in sources:
@@ -165,7 +209,11 @@ def download(plan):
 
 
 def main():
-    """Run one historical operation using the recorded selection."""
+    """Run the CLI's assess, download or profile operation and return 0 or 1.
+
+    Following downloads uses one profiler so files can be verified as they
+    arrive; parallel profiling requires all selected snapshots to be complete.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("assess", "download", "profile"))
     parser.add_argument("--follow-downloads", action="store_true",

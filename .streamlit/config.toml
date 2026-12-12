@@ -1,10 +1,13 @@
 [server]
+# This local capstone serves address data, so the default listener stays on loopback.
 address = "127.0.0.1"
 
 [browser]
+# Running the dashboard does not need to submit Streamlit usage statistics.
 gatherUsageStats = false
 
 [theme]
+# Keep labels and chart backgrounds consistent across all pages.
 base = "light"
 primaryColor = "#006F73"
 backgroundColor = "#FFFFFF"

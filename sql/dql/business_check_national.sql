@@ -1,4 +1,6 @@
 -- Recalculate the two source-derived endpoints independently of the cache.
+-- Join on the full annual grain so each live row compares with one cached row.
+-- IS NOT DISTINCT FROM makes matching NULL statistics equal in the boolean result.
 SELECT live.sale_year, live.population,
        live.transaction_count, live.real_price_count,
        live.median_nominal_gbp, live.median_real_gbp,

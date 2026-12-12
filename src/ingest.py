@@ -1,4 +1,9 @@
-"""Download and validate the capstone's raw data from official sources."""
+"""Download official source files and record evidence of exactly what was saved.
+
+Files are streamed to temporary paths, checked, and then published alongside a
+manifest containing their URL, release, size and SHA-256 checksum. Re-running the
+command can reuse verified files instead of downloading the same snapshot again.
+"""
 
 import argparse
 import csv
@@ -30,18 +35,23 @@ ATTEMPTS = 3
 
 
 class AcquisitionError(Exception):
-    """Report a download or validation failure."""
+    """Signal that a source could not be safely acquired or validated."""
 
 
 class PropertyLinks(HTMLParser):
-    """Collect published Price Paid CSV links by filename."""
+    """Collect filename-to-URL mappings from the official property listing HTML."""
 
     def __init__(self):
+        """Start an empty link catalogue for one publisher page."""
         super().__init__()
         self.urls = {}
 
     def handle_starttag(self, tag, attrs):
-        """Record an absolute CSV link on a known publisher host."""
+        """Inspect an HTML tag and retain recognized absolute Price Paid CSV links.
+
+        Restricting hosts and filenames keeps unrelated page links out of the
+        source catalogue used by the downloader.
+        """
         url = dict(attrs).get("href") or ""
         if tag != "a" or not url.startswith(("https://", "http://")):
             return
@@ -54,22 +64,35 @@ class PropertyLinks(HTMLParser):
 
 
 def retry(operation, label):
-    """Return the operation result or raise after temporary failures recur."""
+    """Call a no-argument operation and return its result, retrying temporary errors.
+
+    ``label`` identifies the work in logs. A bounded exponential delay gives the
+    publisher time to recover; permanent HTTP errors fail immediately.
+    """
     for attempt in range(1, ATTEMPTS + 1):
         try:
             return operation()
         except (AcquisitionError, requests.RequestException) as error:
             response = getattr(error, "response", None)
-            if response is not None and response.status_code not in (408, 429) and response.status_code < 500:
-                raise
+            if response is not None:
+                status = response.status_code
+                # A missing/forbidden URL will not improve by repeating it.
+                if status not in (408, 429) and status < 500:
+                    raise
             if attempt == ATTEMPTS:
                 raise
-            LOG.warning("%s failed (%s). Retrying in %s seconds", label, error, 2 ** (attempt - 1))
-            time.sleep(2 ** (attempt - 1))
+            delay = 2 ** (attempt - 1)
+            LOG.warning("%s failed (%s). Retrying in %s seconds", label, error, delay)
+            time.sleep(delay)
 
 
 def property_sources(session, year=None, *, through_year=None):
-    """Resolve one year or every published year from the official listing links."""
+    """Return Source objects for a requested year or a complete range from 1995.
+
+    ``session`` reads official listing pages; ``through_year`` caps a range.
+    Prefer one whole file or both split parts, never overlapping selections.
+    The existing 2025 URL stays pinned for reproducible initial-load comparisons.
+    """
     if year == 2025:
         return [PROPERTY_2025]
     urls = {}
@@ -78,6 +101,7 @@ def property_sources(session, year=None, *, through_year=None):
     )
     for page in pages:
         def read_page():
+            """Fetch the current listing page and return its recognized CSV links."""
             with session.get(page, timeout=TIMEOUT) as response:
                 response.raise_for_status()
                 parser = PropertyLinks()
@@ -100,21 +124,28 @@ def property_sources(session, year=None, *, through_year=None):
             names = [complete]
         else:
             raise AcquisitionError(f"No complete published CSV coverage for {selected}")
-        sources.extend(
-            Source(urls[name], f"price_paid/{name}", "price_paid", str(selected))
-            for name in names
-        )
+        for name in names:
+            sources.append(Source(urls[name], f"price_paid/{name}", "price_paid", str(selected)))
     return sources
 
 
 def fingerprint(path):
-    """Return the SHA-256 digest of a file, reading it in bounded chunks."""
+    """Return the SHA-256 hex digest of a local file without loading it all.
+
+    File size alone cannot detect changed bytes, so the manifest uses this
+    checksum to establish whether a saved snapshot is still the same file.
+    """
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def validate(path, source):
-    """Check the expected dataset format and raise on invalid content."""
+    """Check a downloaded path against its Source format; return nothing on success.
+
+    ZIP integrity and expected contents catch corrupt archives. CSV signatures
+    catch wrong downloads such as an HTML error page before a file is published.
+    Full row-level quality checks belong to the profiling and cleaning stages.
+    """
     if source.dataset == "postcodes":
         try:
             with ZipFile(path) as archive:
@@ -130,6 +161,7 @@ def validate(path, source):
             raise AcquisitionError("Invalid postcode ZIP") from error
         return
     try:
+        # CPIH may include a BOM; Latin-1 permits all raw property bytes here.
         encoding = "utf-8-sig" if source.dataset == "cpih" else "latin-1"
         with path.open(encoding=encoding, newline="") as stream:
             rows = csv.reader(stream, strict=True)
@@ -149,7 +181,12 @@ def validate(path, source):
 
 
 def download(session, source, destination):
-    """Stream and validate one file before moving it to its final path."""
+    """Save one Source at destination and return its provenance manifest entry.
+
+    Stream chunks to bound memory, hash the bytes while writing, and verify the
+    transfer length when supplied. Only a validated temporary file replaces the
+    final path, so readers cannot mistake a partial download for a snapshot.
+    """
     temporary = destination.with_suffix(destination.suffix + ".part")
     try:
         with session.get(
@@ -160,6 +197,7 @@ def download(session, source, destination):
                 raise AcquisitionError(f"Expected HTTP 200, received {response.status_code}")
             length = response.headers.get("Content-Length", "")
             encoded = response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            # Compressed response lengths describe transport bytes, not saved bytes.
             expected = int(length) if length.isascii() and length.isdecimal() and not encoded else None
             if expected is None and source.dataset != "postcodes" and not (
                 "chunked" in response.headers.get("Transfer-Encoding", "").lower()
@@ -197,14 +235,23 @@ def download(session, source, destination):
 
 
 def write_manifest(path, manifest):
-    """Publish complete JSON with an atomic replacement on the same volume."""
+    """Write the manifest dictionary as complete JSON at path.
+
+    Replacing a temporary file on the same volume prevents readers from seeing
+    half-written provenance while the downloader records completed files.
+    """
     temporary = path.with_suffix(".json.part")
     temporary.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
 def extract_postcodes(archive_path, entry, raw_dir):
-    """Extract verified ZIP members and return their relative paths and fingerprints."""
+    """Extract a verified postcode ZIP and return relative-path/checksum mappings.
+
+    ``entry`` supplies the archive checksum for a snapshot-specific directory.
+    Reuse matching extracted files; otherwise stage a complete replacement and
+    reject archive paths that could escape the extraction directory.
+    """
     output = archive_path.parent / f"onspd-may-2026-{entry['sha256']}"
     previous = entry.get("extracted", {})
     if previous and all(
@@ -219,6 +266,7 @@ def extract_postcodes(archive_path, entry, raw_dir):
         staging.mkdir()
         with ZipFile(archive_path) as archive:
             for member in archive.infolist():
+                # Treat Windows separators and drive names as paths even on macOS.
                 name = PureWindowsPath(member.filename)
                 if name.anchor or not name.parts or any(
                     part == ".." or part.endswith((" ", ".")) or ":" in part
@@ -241,11 +289,19 @@ def extract_postcodes(archive_path, entry, raw_dir):
 
 
 def acquire(session, sources, raw_dir, *, preserve_existing=False):
-    """Download selected files, saving successful work after each file."""
+    """Acquire Sources into raw_dir and update the manifest after each success.
+
+    Matching URL, size and checksum allow a safe replay. ``preserve_existing``
+    makes a mismatch an error instead of replacing a historical local snapshot.
+    A file lock keeps concurrent downloaders from overwriting each other's work.
+    """
     raw_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = raw_dir / "manifest.json"
     with FileLock(raw_dir / ".acquisition.lock", timeout=0):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+        if manifest_path.exists():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            manifest = {}
         for source in sources:
             destination = raw_dir / source.path
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -270,7 +326,11 @@ def acquire(session, sources, raw_dir, *, preserve_existing=False):
 
 
 def main(argv=None):
-    """Parse CLI arguments and return a nonzero status on acquisition failure."""
+    """Acquire the CLI-selected sources and return 0 for success or 1 for failure.
+
+    ``argv`` can supply arguments in tests; None uses the process command line.
+    Without flags, download the pinned 2025 property, CPIH and postcode sources.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--year", type=int, help="download only this property year")

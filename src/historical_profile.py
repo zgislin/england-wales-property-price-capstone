@@ -1,4 +1,10 @@
-"""Stream historical property records and compare identifiers using disk buckets."""
+"""Profile complete reporting years while checking duplicates across all files.
+
+CSV rows feed counters and price frequencies instead of a full in-memory table.
+Transaction IDs and record hashes are written to disk partitions; sorting one
+partition at a time limits duplicate-check memory. Workers keep complete years
+together, then combine their partitions to detect duplicates across workers too.
+"""
 
 import csv
 import hashlib
@@ -24,11 +30,16 @@ from .profile import (
 
 LOG = logging.getLogger(__name__)
 BUCKETS = 64
+# Every scratch record stores a 16-byte key followed by a 2-byte file index.
 RECORD_SIZE = 18
 
 
 def reference_keys(postcode_zip, cpih_csv):
-    """Read only the normalized postcode keys and valid monthly CPIH keys."""
+    """Return postcode keys and valid CPIH months from verified reference paths.
+
+    Keep only lookup keys needed for coverage checks. Reject duplicate postcode
+    keys because a supposedly one-row lookup could multiply joined sale rows.
+    """
     _, monthly = profile_cpih(cpih_csv)
     with ZipFile(postcode_zip) as archive, postcode_rows(archive) as stream:
         reader = csv.reader(stream, strict=True)
@@ -44,7 +55,11 @@ def reference_keys(postcode_zip, cpih_csv):
 
 
 def median_price(frequencies):
-    """Compute the exact median using counts per distinct price."""
+    """Return the median from price frequencies, or None for no prices.
+
+    Count toward the two middle ranks without expanding repeated prices. Odd
+    totals use one middle value; even totals average the two middle values.
+    """
     total = frequencies.total()
     if not total:
         return None
@@ -59,9 +74,15 @@ def median_price(frequencies):
 
 
 def scan_file(path, year, postcodes, monthly, prices, record_keys):
-    """Stream a file into year aggregates and send valid duplicate keys to scratch storage."""
+    """Return quality counters and date bounds for one reporting-year CSV.
+
+    ``postcodes``/``monthly`` provide coverage keys. Update the supplied price
+    Counter and call ``record_keys`` with each UUID (or None) and payload hash.
+    Report invalid data rather than removing it from row and coverage totals.
+    """
     counts, categories, statuses = Counter(), Counter(), Counter()
     first = last = None
+    # Preserve unexpected source bytes so payload fingerprints remain faithful.
     with path.open(encoding="utf-8-sig", errors="surrogateescape", newline="") as stream:
         for row in csv.reader(stream, strict=True):
             counts["rows"] += 1
@@ -80,6 +101,7 @@ def scan_file(path, year, postcodes, monthly, prices, record_keys):
             payload = "\0".join(row[1:]).encode("utf-8", errors="surrogateescape")
             if payload.count(b"\0") != len(row) - 2:
                 raise ValueError(f"Embedded NUL at record {counts['rows']} in {path.name}")
+            # Exclude the ID: identical sale details under different IDs matter too.
             record_keys(identifier, hashlib.blake2b(payload, digest_size=16).digest())
             try:
                 day = transfer_date(row[2])
@@ -121,7 +143,12 @@ def scan_file(path, year, postcodes, monthly, prices, record_keys):
 
 
 def bucket_duplicates(paths, files):
-    """Sort one bounded bucket at a time and summarize duplicate-key multiplicity."""
+    """Return within-file excess and cross-file key counts from scratch fragments.
+
+    ``paths`` yields fragments for each partition, and ``files`` maps stored
+    indices to names. Equal keys always share a partition, so sorting partitions
+    separately still finds duplicates across files and across worker fragments.
+    """
     within = Counter()
     across_pairs = Counter()
     cross_groups = 0
@@ -142,8 +169,8 @@ def bucket_duplicates(paths, files):
                 within[files[index]] += count - 1
             if len(counts) > 1:
                 cross_groups += 1
-                for i, j in combinations(sorted(counts), 2):
-                    across_pairs[f"{files[i]} | {files[j]}"] += 1
+                for first_index, second_index in combinations(sorted(counts), 2):
+                    across_pairs[f"{files[first_index]} | {files[second_index]}"] += 1
     return {
         "within_file_excess": dict(within),
         "cross_file_distinct_keys": cross_groups,
@@ -152,15 +179,22 @@ def bucket_duplicates(paths, files):
 
 
 def profile_files(inputs, postcodes, monthly, scratch, *, verify=None, file_indices=None):
-    """Aggregate results by year and compare IDs and record payloads across all files."""
+    """Return file/year profiles for ``(year, path)`` inputs using scratch storage.
+
+    ``verify`` can check each snapshot immediately before scanning. With global
+    ``file_indices``, leave duplicate fragments for the parent worker to merge;
+    otherwise finish duplicate checks here. Price counts reset for each year.
+    """
     inputs = sorted(inputs, key=lambda item: (item[0], item[1].name))
     files = [path.name for _, path in inputs]
     years, file_totals = {}, {}
-    paths = {kind: [Path(scratch) / f"{kind}-{i}.bin" for i in range(BUCKETS)]
-             for kind in ("ids", "payloads")}
+    paths = {}
+    for kind in ("ids", "payloads"):
+        paths[kind] = [Path(scratch) / f"{kind}-{index}.bin" for index in range(BUCKETS)]
     with ExitStack() as stack:
-        outputs = {kind: [stack.enter_context(path.open("wb", buffering=256 * 1024)) for path in group]
-                   for kind, group in paths.items()}
+        outputs = {}
+        for kind, group in paths.items():
+            outputs[kind] = [stack.enter_context(path.open("wb", buffering=256 * 1024)) for path in group]
         indexed = enumerate(inputs)
         for year, year_group in groupby(indexed, key=lambda item: item[1][0]):
             prices, counts, categories, statuses = Counter(), Counter(), Counter(), Counter()
@@ -173,7 +207,11 @@ def profile_files(inputs, postcodes, monthly, scratch, *, verify=None, file_indi
                 year_files.append(path.name)
 
                 def record_keys(identifier, payload):
-                    """Write each key with its file index to the corresponding disk bucket."""
+                    """Write the ID and payload hash with this file's global index.
+
+                    Partition by the first byte so equal keys always meet during
+                    duplicate checks without keeping all historical keys in RAM.
+                    """
                     if identifier is not None:
                         outputs["ids"][identifier[0] % BUCKETS].write(identifier + file_index)
                     outputs["payloads"][payload[0] % BUCKETS].write(payload + file_index)
@@ -206,10 +244,15 @@ def profile_files(inputs, postcodes, monthly, scratch, *, verify=None, file_indi
 
 
 def finish_duplicates(result, scratches, files):
-    """Summarize key buckets after all scans complete, including across workers."""
+    """Return profiles plus duplicate summaries from all worker scratch directories.
+
+    Merge fragments by partition before checking keys so parallel scans produce
+    the same cross-file evidence as a single scan.
+    """
     def fragments(kind):
-        """Yield all fragments for each key partition."""
-        return ([scratch / f"{kind}-{i}.bin" for scratch in scratches] for i in range(BUCKETS))
+        """Yield each partition's fragment paths across every worker directory."""
+        for index in range(BUCKETS):
+            yield [scratch / f"{kind}-{index}.bin" for scratch in scratches]
 
     LOG.info("Checking duplicate identifiers across files")
     identifiers = bucket_duplicates(fragments("ids"), files)
@@ -221,15 +264,28 @@ def finish_duplicates(result, scratches, files):
 
 
 def scan_shard(inputs, postcodes, monthly, scratch, file_indices):
-    """Run one worker's complete years and leave binary key fragments for merging."""
+    """Return one worker's year/file profiles, leaving key fragments in scratch.
+
+    Use global file indices so the parent can attribute duplicates after merging
+    fragments from workers that scanned different reporting years.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     return profile_files(inputs, postcodes, monthly, scratch, file_indices=file_indices)
 
 
 def profile_parallel(inputs, postcodes, monthly, scratch, workers):
-    """Spread whole years across bounded workers, then merge their duplicate keys."""
+    """Return a combined profile after scanning whole years in separate processes.
+
+    ``workers`` limits concurrency. Keeping each year's split files in one shard
+    preserves year-level medians; final fragment merging finds cross-year keys.
+    """
     groups = [list(group) for _, group in groupby(sorted(inputs), key=lambda item: item[0])]
-    shards = [[item for group in groups[i::workers] for item in group] for i in range(workers)]
+    shards = []
+    for worker_index in range(workers):
+        shard = []
+        for year_group in groups[worker_index::workers]:
+            shard.extend(year_group)
+        shards.append(shard)
     files = [path.name for _, path in sorted(inputs)]
     indices = {name: index for index, name in enumerate(files)}
     scratches = [Path(scratch) / str(index) for index in range(workers)]
@@ -248,7 +304,12 @@ def profile_parallel(inputs, postcodes, monthly, scratch, workers):
 
 
 def profile(plan, *, follow=False, workers=1):
-    """Verify the frozen selection and write aggregate historical profiling evidence."""
+    """Verify a saved selection plan and write the historical profile JSON report.
+
+    ``follow`` waits for downloader manifest entries before scanning each file;
+    otherwise inputs must already exist. ``workers`` selects serial or parallel
+    scanning. Temporary duplicate partitions are removed after the report forms.
+    """
     started = perf_counter()
     sources, manifest = selected_inputs(plan)
     by_name = {(RAW_DIR / source.path).name: source for source in sources}
@@ -256,7 +317,11 @@ def profile(plan, *, follow=False, workers=1):
     snapshots = {}
 
     def verify(path):
-        """Wait for an atomic manifest entry when following a running download."""
+        """Verify a selected path and record its checksum in the report snapshots.
+
+        When following downloads, wait for a published manifest entry rather
+        than trusting file existence: a transfer may still be incomplete.
+        """
         source = by_name[path.name]
         current = read_manifest(RAW_DIR)
         if follow and source.path not in current:

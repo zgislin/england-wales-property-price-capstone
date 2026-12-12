@@ -1,4 +1,7 @@
 -- Use the national cache, whose medians were calculated from individual transactions.
+-- One row per complete year/population supplies prices, volume and growth.
+-- Partition by population to avoid crossing A/ALL series, and require adjacent
+-- years for YoY values. FIRST_VALUE supplies the 1995 baseline within each series.
 WITH history AS (
     SELECT sale_year, population, transaction_count, median_nominal_gbp,
            mean_nominal_gbp, median_real_gbp, mean_real_gbp,

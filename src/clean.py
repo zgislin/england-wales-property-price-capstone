@@ -1,4 +1,9 @@
-"""Validate source values and resolve geography for the initial capstone load."""
+"""Turn source text into validated values for the initial database load.
+
+These helpers accept CSV rows or postcode lookup files and return typed Python
+values. They raise on data that would break the database contract, while keeping
+unknown geography names as nulls so missing coverage remains visible.
+"""
 
 import csv
 import io
@@ -36,9 +41,15 @@ PSEUDO_REGIONS = dict(zip(
 
 
 def property_values(row):
-    """Validate a Price Paid record and return its typed ID, date, price and postcode key."""
+    """Return ``(UUID, date, whole-pound price, postcode key)`` for a source row.
+
+    The caller supplies a width-checked Price Paid row. Reject invalid codes and
+    prices that cannot fit the database's positive BIGINT price column.
+    """
     try:
-        identifier, day, price = UUID(row[0]), transfer_date(row[2]), integer(row[1])
+        identifier = UUID(row[0])
+        day = transfer_date(row[2])
+        price = integer(row[1])
     except ValueError as error:
         raise ValueError("Invalid transaction identifier, transfer date or price") from error
     if not 0 < price <= 2**63 - 1:
@@ -50,7 +61,12 @@ def property_values(row):
 
 
 def monthly_cpih(rows):
-    """Return exact monthly L522 values and release metadata, rejecting gaps or duplicates."""
+    """Return monthly CPIH values by date and metadata from two-column rows.
+
+    Annual and quarterly observations are ignored because sales join by month.
+    Exact Decimal values, complete coverage and the March 2026 reference value
+    are required so later inflation calculations use the intended series.
+    """
     metadata, monthly = {}, {}
     for label, value in rows:
         if label in CPIH_METADATA:
@@ -72,6 +88,7 @@ def monthly_cpih(rows):
         raise ValueError("Expected CPIH series L522 with a release date")
     if monthly.get(date(2026, 3, 1)) != Decimal("140.8"):
         raise ValueError("March 2026 CPIH must equal 140.8")
+    # Start no later than 1995 so every historical property month can be joined.
     expected = set(month_span(min(min(monthly), date(1995, 1, 1)), max(monthly)))
     if expected != {period.isoformat()[:7] for period in monthly}:
         raise ValueError("CPIH monthly coverage contains gaps")
@@ -79,7 +96,11 @@ def monthly_cpih(rows):
 
 
 def postcode_parts(key):
-    """Return area, district and sector for a standard key, or nulls for legacy formats."""
+    """Split a normalized postcode into area, district and sector.
+
+    Return three nulls for legacy/nonstandard keys: inventing subdivisions for
+    those values would make later geography summaries misleading.
+    """
     if not POSTCODE_SHAPE.fullmatch(key):
         return None, None, None
     district = key[:-3]
@@ -88,7 +109,11 @@ def postcode_parts(key):
 
 
 def geography_lookups(archive):
-    """Read official country, region and local authority name lookups from the verified ZIP."""
+    """Return country, region and authority code-to-name maps from a verified ZIP.
+
+    Require one official CSV per geography and unique keys before these maps
+    supply dimension labels. Otherwise a lookup could silently overwrite names.
+    """
     maps = {}
     for code in ("CTRY", "RGN", "LAD"):
         members = [name for name in archive.namelist()
@@ -112,26 +137,39 @@ def geography_lookups(archive):
 
 
 class PostcodeCleaner:
-    """Resolve names, normalized keys, dates and postal subdivisions for ONSPD rows."""
+    """Use official lookup maps to convert ONSPD rows into database-ready values."""
 
     def __init__(self, lookups):
+        """Store the country, region and authority maps returned by geography_lookups.
+
+        Built-in country names also cover the Crown Dependencies in ONSPD.
+        """
         self.country = {**COUNTRY_NAMES, **lookups["CTRY"]}
         self.region = lookups["RGN"]
         self.authority = lookups["LAD"]
 
     def clean(self, row):
-        """Return the typed geography and labels while retaining unresolved names as nulls."""
+        """Return a normalized key, lifecycle dates, names and postal subdivisions.
+
+        ``row`` follows ``POSTCODE_FIELDS``. Its three postcode representations
+        must agree after normalization, and termination cannot precede creation.
+        Unknown region/authority names remain null for explicit coverage checks.
+        """
         pcd7, pcd8, pcds, start, end = row[:5]
         key = postcode_key(pcds)
         if not key or postcode_key(pcd7) != key or postcode_key(pcd8) != key:
             raise ValueError("ONS postcode representations disagree or are blank")
-        introduced, terminated = year_month(start), year_month(end) if end else None
+        introduced = year_month(start)
+        terminated = year_month(end) if end else None
         if terminated and terminated < introduced:
             raise ValueError("Postcode termination precedes introduction")
         country_code, region_code, authority_code = row[16], row[17], row[7]
         country = self.country.get(country_code)
         if country_code not in COUNTRY_NAMES or not country:
             raise ValueError("Unrecognized ONS country code")
-        region = (country if PSEUDO_REGIONS.get(region_code) == country_code
-                  else self.region.get(region_code))
+        # ONS uses country-level pseudo-regions outside England.
+        if PSEUDO_REGIONS.get(region_code) == country_code:
+            region = country
+        else:
+            region = self.region.get(region_code)
         return key, introduced, terminated, country, region, self.authority.get(authority_code), postcode_parts(key)

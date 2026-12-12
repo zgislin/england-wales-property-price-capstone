@@ -1,4 +1,6 @@
 -- Retain source values as text. The loader supplies 1-based record ordinals.
+-- Grain: one physical record in one file snapshot. A transaction UUID can recur
+-- in revised files, so it cannot identify a staging row by itself.
 CREATE TABLE staging.price_paid (
     source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     source_row_number BIGINT NOT NULL CHECK (source_row_number > 0),
@@ -22,6 +24,7 @@ CREATE TABLE staging.price_paid (
 );
 
 -- Keep metadata and all frequencies in this copy of the physical CSV.
+-- Monthly CPIH selection happens later; retaining every row makes it auditable.
 CREATE TABLE staging.cpih (
     source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     source_row_number BIGINT NOT NULL CHECK (source_row_number > 0),
@@ -31,6 +34,7 @@ CREATE TABLE staging.cpih (
 );
 
 -- Stage the national CSV once. The area splits and TXT overlap it.
+-- Keep publisher columns as text so raw values survive before typed promotion.
 CREATE TABLE staging.postcode_directory (
     source_file_id BIGINT NOT NULL REFERENCES core.source_file (source_file_id),
     source_row_number BIGINT NOT NULL CHECK (source_row_number > 0),

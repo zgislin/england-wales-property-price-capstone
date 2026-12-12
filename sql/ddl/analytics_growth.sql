@@ -1,3 +1,5 @@
+-- LAG finds the previous observed row; the explicit year/status checks below
+-- ensure a gap or provisional year is not presented as annual complete growth.
 CREATE OR REPLACE VIEW analytics.vw_annual_growth AS
 WITH previous AS (
     SELECT prices.*,
@@ -25,6 +27,9 @@ SELECT *,
             THEN low_volume OR previous_count < 30 END AS comparison_low_volume
 FROM previous;
 
+-- Require both complete endpoints for each level/population/group comparison.
+-- Keep low-volume groups visible, but only named groups with >=30 sales at both
+-- endpoints receive ranks. RANK keeps gaps after ties; DENSE_RANK does not.
 CREATE OR REPLACE FUNCTION analytics.long_term_growth(
     start_year INTEGER, end_year INTEGER, requested_level TEXT, requested_population TEXT
 ) RETURNS TABLE (
@@ -63,6 +68,8 @@ CREATE OR REPLACE FUNCTION analytics.long_term_growth(
     WINDOW ranked AS (ORDER BY s.score DESC NULLS LAST)
 $$;
 
+-- Count quality gaps within the full selected population, including unresolved
+-- sales. COUNT(*) gives the denominator; filtered counts describe each issue.
 CREATE OR REPLACE VIEW analytics.vw_data_quality_annual AS
 SELECT sale_year, year_status, ppd_category, COUNT(*) AS transaction_count,
        COUNT(*) FILTER (WHERE postcode_match_status = 'MISSING_POSTCODE') AS missing_postcode_count,

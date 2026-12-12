@@ -1,4 +1,7 @@
 -- Bind the compact country/type export as a JSON array. No fact tables need rereading.
+-- Compare 1995 and 2021 with 2025 within the same level/population/group key.
+-- NULL-safe key equality keeps the unresolved group available for quality review.
+-- Endpoint counts flag thin comparisons without removing their reported values.
 WITH annual AS (
     SELECT *
     FROM JSONB_TO_RECORDSET(%(annual)s) AS price(

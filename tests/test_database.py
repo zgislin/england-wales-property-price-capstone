@@ -1,4 +1,8 @@
-"""Verify that the database entry point is restricted to the development target."""
+"""Protect the local target guard and the dashboard's separate reader identity.
+
+Offline tests intercept connection creation so they cannot contact PostgreSQL.
+The opt-in live test checks real grants and rolls back its temporary probes.
+"""
 
 import os
 from unittest.mock import Mock
@@ -30,6 +34,7 @@ def local_settings(monkeypatch):
 
 @pytest.mark.parametrize(("key", "value"), [("PGDATABASE", "postgres"), ("PGHOST", "db.example.test")])
 def test_connect_rejects_other_targets(monkeypatch, local_settings, key, value):
+    """Reject a foreign database or host before credentials reach a connection."""
     monkeypatch.setenv(key, value)
     with pytest.raises(database.ConfigurationError, match="Only the local"):
         database.connect()
@@ -37,15 +42,18 @@ def test_connect_rejects_other_targets(monkeypatch, local_settings, key, value):
 
 
 def test_connect_opts_into_loopback(local_settings):
+    """Pin the network address and database even when a hostname is configured."""
     database.connect()
     assert local_settings.call_args.kwargs["hostaddr"] == "127.0.0.1"
     assert local_settings.call_args.kwargs["dbname"] == database.TARGET
 
 
 def test_dashboard_login_never_uses_administrative_password(monkeypatch, local_settings):
+    """Require the reader's own secret so missing settings cannot grant admin access."""
     paths = []
 
     def read_settings(path, **kwargs):
+        """Record the secret file selected without reading real credentials."""
         paths.append(path.name)
         return {"DASHBOARD_PGPASSWORD": "reader_test_secret"}
 
@@ -65,7 +73,11 @@ def test_dashboard_login_never_uses_administrative_password(monkeypatch, local_s
 @pytest.mark.skipif(os.getenv("CAPSTONE_TEST_DASHBOARD") != "1",
                     reason="requires the configured restricted local login")
 def test_live_dashboard_privileges_and_synthetic_write_denials():
-    """Verify login privileges and exercise write denials on a rolled-back probe."""
+    """Prove real reader grants deny writes even outside application UI controls.
+
+    All probe DDL is enclosed in a forced rollback; nested transactions recover
+    from each expected permission error so later denials can also be checked.
+    """
     with database.connect_dashboard() as reader:
         database.verify_target(reader)
         assert reader.execute("SELECT current_user").fetchone() == ("dashboard_reader",)

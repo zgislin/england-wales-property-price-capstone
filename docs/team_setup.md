@@ -37,9 +37,11 @@ For **Find a home**, run `python -m src.property_sales` once per database using 
 
 For full-postcode rankings and quarterly regional sales counts on the **Housing market map**, run `python -m src.market_map` once per database using the same administrator configuration.
 
+For **Top 10 rankings**, copy the matching `data/historical/business_analysis/property_rankings.json` from the release owner, or run `python -m src.property_rankings --refresh` after registering the complete release. Refresh uses the project administrator configuration and scans the approved residential sales as a maintenance job. The page reads only the compact JSON file and checks its separate release signature. `src.dashboard_data --check` and `--publish-existing` do not build or validate this additional cache; a missing or stale file produces setup guidance on the rankings page.
+
 **Compact development.** In a fresh dedicated local database, run `python -m src.database --setup`, then `python -m src.load` with the approved 2025 CSV, CPIH CSV, ONSPD ZIP and matching acquisition manifest. This supports sample ingestion and database checks. Dashboard release validation expects the complete 1995–2025 data and supporting evidence. A sample database cannot serve those full-release KPIs.
 
-**Full verified release.** Use an approved restore plus the compact evidence package, or replay the pinned original files. A restore-based presenter needs `data/raw/manifest.json`, `data/historical/selection.json`, `data/historical/profile.json`, `data/historical/analytics_audit.json`, and the following files in `data/historical/business_analysis/`: `national.json`, `region.json`, `country_type.json`, `postcode.json`, `quality.json`, `country_type_growth.json`, `check_national.json` and `check_median.json`. Recreate the local release registration with `python -m src.dashboard_data --publish-existing`. Full replay also needs the original raw bytes for all selected files. Live tests additionally need the approved local target and available release.
+**Full verified release.** Use an approved restore plus the compact evidence package, or replay the pinned original files. A restore-based presenter needs `data/raw/manifest.json`, `data/historical/selection.json`, `data/historical/profile.json`, `data/historical/analytics_audit.json`, and the following files in `data/historical/business_analysis/`: `national.json`, `region.json`, `country_type.json`, `postcode.json`, `quality.json`, `country_type_growth.json`, `check_national.json` and `check_median.json`. Include `property_rankings.json` to present **Top 10 rankings**, or rebuild it as described above. Recreate the core release registration with `python -m src.dashboard_data --publish-existing`. Full replay also needs the original raw bytes for all selected files. Live tests additionally need the approved local target, available release and prepared page-specific results.
 
 If the check reports missing evidence files, obtain the complete matching package above and the database restore from the release owner. `--publish-existing` validates existing evidence; it does not download or recreate it. If only `data/historical/business_analysis/dashboard_release.json` is missing and the matching evidence and database are already present, run `python -m src.dashboard_data --publish-existing`, then repeat `--check`. For unreadable or changed evidence, restore or regenerate the intended release using the [release and refresh instructions](dashboard_architecture.md#release-and-refresh).
 
@@ -57,6 +59,7 @@ python -m src.analysis country_type_growth
 python -m src.business_validation
 python -m src.dashboard_data --publish-existing
 python -m src.postcode_analysis --refresh
+python -m src.property_rankings --refresh
 python -m streamlit run dashboard.py --server.address 127.0.0.1
 ```
 

@@ -1,4 +1,10 @@
-"""Measure ordinary analytical queries and verify the real reporting population."""
+"""Check reporting views against independent profiles and exact CPIH arithmetic.
+
+Read-only queries measure complete-year coverage, category populations and
+geography rollups. A raw-file worked example verifies the inflation direction
+and rounding, while saved execution plans describe the cost of representative
+queries. Audit evidence is written even when a comparison fails.
+"""
 
 import csv
 import json
@@ -50,14 +56,24 @@ QUERIES = {
 
 
 def measure(connection, query):
-    """Run a query and retain elapsed time and actual results."""
+    """Return elapsed client seconds and fetched rows for one read-only query.
+
+    Keeping actual rows alongside timings makes a fast but incorrect reporting
+    query visible; the caller establishes the read-only transaction.
+    """
     started = perf_counter()
     rows = connection.execute(query).fetchall()
     return {"seconds": round(perf_counter() - started, 2), "rows": rows}
 
 
 def audit_differences(report, profile, monthly, example):
-    """Compare SQL results to the independently profiled files of this release."""
+    """Return failed checks against source profiles and a raw transaction example.
+
+    monthly supplies exact Decimal index observations; example is the first
+    approved 2025 CSV record. Multiplying nominal price by reference/sale CPIH
+    expresses the sale in March 2026 pounds. Decimal ROUND_HALF_UP matches SQL's
+    monetary rounding without introducing binary floating-point approximations.
+    """
     years = profile["years"]
     total = profile["total_rows"]
     counts = [year["counts"] for year in years.values()]
@@ -66,6 +82,8 @@ def audit_differences(report, profile, monthly, example):
     reference, = monthly["2026-03"]
     price = Decimal(example[1])
     sale_cpih, = monthly[example[2][:7]]
+    # Multiply before dividing, matching the SQL numeric expression exactly.
+    # Reusing a rounded/intermediate factor could change a boundary penny.
     real_price = (price * reference / sale_cpih).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     expected_coverage = (
         "COMPLETE", total, sum(count.get("matched_inflation", 0) for count in counts), 1,
@@ -93,7 +111,12 @@ def audit_differences(report, profile, monthly, example):
 
 
 def main():
-    """Use read-only PostgreSQL queries for evidence and real execution plans."""
+    """Collect read-only measurements/plans and save the reconciled audit report.
+
+    EXPLAIN ANALYZE actually runs these SELECTs, so both ordinary measurements
+    and plan collection share the explicit read-only transaction. The source
+    example must match the same checksum used by the historical profile.
+    """
     report = {}
     with connect() as connection:
         connection.execute("SET TRANSACTION READ ONLY")

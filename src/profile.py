@@ -1,4 +1,10 @@
-"""Measure the local capstone snapshots and print aggregate results as JSON."""
+"""Measure saved source quality and likely join behavior before loading a database.
+
+Profiles report missing values, invalid formats, duplicate keys and lookup
+coverage without changing source files. Rows are read in batches; most summaries
+keep counts rather than whole records. Exact key checks intentionally retain key
+sets so duplicate and join counts stay exact.
+"""
 
 import argparse
 import csv
@@ -37,12 +43,20 @@ MONTHS = {name: index for index, name in enumerate(
 
 
 def postcode_key(value):
-    """Remove all whitespace and uppercase a postcode for comparison."""
+    """Return a comparison key by uppercasing text and removing all whitespace.
+
+    Official postcode columns use different padding, so raw text is unsuitable
+    as a join key. Shape validation is separate to keep legacy keys visible.
+    """
     return "".join(value.upper().split())
 
 
 def batches(rows, width, label):
-    """Yield bounded batches and fail explicitly on a malformed record width."""
+    """Yield width-checked lists from a CSV iterator, capped at BATCH_SIZE rows.
+
+    ``label`` identifies malformed records in errors. Checking width before
+    positional access prevents missing or extra fields from shifting meaning.
+    """
     count = 0
     while batch := list(islice(rows, BATCH_SIZE)):
         for row in batch:
@@ -55,9 +69,14 @@ def batches(rows, width, label):
 
 
 class Columns:
-    """Summarize blank counts, bounded distinct counts and selected typed ranges."""
+    """Accumulate column quality statistics while retaining bounded value sets."""
 
     def __init__(self, names, parsers=None):
+        """Set source column names and optional text-to-value validation functions.
+
+        Distinct values are retained only up to DISTINCT_LIMIT; exact large
+        cardinalities are unnecessary for this per-column overview.
+        """
         self.names = names
         self.parsers = parsers or {}
         self.rows = 0
@@ -67,7 +86,11 @@ class Columns:
         self.ranges = {}
 
     def add(self, batch):
-        """Update per-column measurements using the frequencies within a batch."""
+        """Add a width-checked batch to blank, distinct, invalid and range counts.
+
+        Count repeated text first so typed parsing runs once per distinct value
+        in the batch while invalid counts still represent source rows.
+        """
         self.rows += len(batch)
         for name, values in zip(self.names, zip(*batch)):
             counts = Counter(values)
@@ -77,6 +100,7 @@ class Columns:
             if seen is not None:
                 seen.update(counts)
                 if len(seen) > DISTINCT_LIMIT:
+                    # Stop retaining high-cardinality values to keep memory bounded.
                     self.values[name] = None
             if name in self.parsers:
                 for value, count in counts.items():
@@ -89,30 +113,37 @@ class Columns:
                     self.ranges[name] = min(low, parsed), max(high, parsed)
 
     def result(self):
-        """Return JSON-ready statistics in source column order."""
+        """Return JSON-ready measurements, preserving the source column order."""
+        fields = {}
+        for name in self.names:
+            distinct_values = self.values[name]
+            fields[name] = {
+                "missing": self.missing[name],
+                "missing_pct": round(100 * self.missing[name] / self.rows, 5) if self.rows else 0,
+                "distinct_nonblank": len(distinct_values) if distinct_values is not None else ">1000",
+            }
+            if name in self.parsers:
+                fields[name]["invalid_nonblank"] = self.invalid[name]
+                fields[name]["range"] = (
+                    [str(value) for value in self.ranges[name]] if name in self.ranges else None
+                )
         return {
             "rows": self.rows,
             "columns": len(self.names),
-            "fields": {name: {
-                "missing": self.missing[name],
-                "missing_pct": round(100 * self.missing[name] / self.rows, 5) if self.rows else 0,
-                "distinct_nonblank": len(self.values[name]) if self.values[name] is not None else ">1000",
-                **({"invalid_nonblank": self.invalid[name],
-                    "range": list(map(str, self.ranges[name])) if name in self.ranges else None}
-                   if name in self.parsers else {}),
-            } for name in self.names},
+            "fields": fields,
         }
 
 
 class Keys:
-    """Track exact key uniqueness, retaining counts only for repeated keys."""
+    """Track exact unique keys and the excess occurrences of repeated keys."""
 
     def __init__(self):
+        """Create the seen-key set and a separate counter for duplicate excess."""
         self.seen = set()
         self.repeated = Counter()
 
     def add(self, key):
-        """Record a key and count each occurrence after its first."""
+        """Record one key, counting only occurrences after its first as excess."""
         if key in self.seen:
             self.repeated[key] += 1
         else:
@@ -120,7 +151,13 @@ class Keys:
 
 
 def exact_duplicates(rows, key, repeated):
-    """Count repeated full rows within groups with nonunique business keys."""
+    """Return excess identical rows among keys already known to be repeated.
+
+    ``rows`` is a fresh CSV iterator, ``key`` extracts its business key, and
+    ``repeated`` contains duplicate keys from the first pass. Restricting the
+    second pass keeps unique full rows out of memory and distinguishes a reused
+    identifier from an exact repeated record.
+    """
     seen = set()
     excess = 0
     for row in rows:
@@ -132,14 +169,22 @@ def exact_duplicates(rows, key, repeated):
 
 
 def integer(value):
-    """Parse a signed ASCII integer without accepting formatting artifacts."""
+    """Return an int from signed ASCII digits; reject separators and other text.
+
+    A strict source contract avoids accepting decimal prices or Unicode digits
+    that the database's whole-pound source field does not represent.
+    """
     if not re.fullmatch(r"[+-]?[0-9]+", value):
         raise ValueError(value)
     return int(value)
 
 
 def decimal(value):
-    """Parse a finite decimal, preserving source precision."""
+    """Return a finite Decimal from source text, preserving its exact precision.
+
+    Binary floating point would introduce rounding before inflation arithmetic;
+    NaN and infinite values cannot serve as valid CPIH observations.
+    """
     number = Decimal(value)
     if not number.is_finite():
         raise ValueError(value)
@@ -147,28 +192,39 @@ def decimal(value):
 
 
 def transfer_date(value):
-    """Parse the published date and validate the midnight time suffix."""
+    """Return a date from the published ``YYYY-MM-DD 00:00`` source format.
+
+    Validate the entire text so an unexpected time is not silently discarded.
+    """
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} 00:00", value):
         raise ValueError(value)
     return date.fromisoformat(value[:10])
 
 
 def year_month(value):
-    """Validate a compact year and month and return a first-of-month date."""
+    """Return the first day of a valid compact ``YYYYMM`` postcode lifecycle month."""
     if not re.fullmatch(r"[0-9]{6}", value):
         raise ValueError(value)
     return date(int(value[:4]), int(value[4:]), 1)
 
 
 def month_span(first, last):
-    """Yield ISO year-month keys for the inclusive range."""
+    """Yield ``YYYY-MM`` keys from first through last, including both months.
+
+    Calendar month offsets avoid assuming that every month has the same length.
+    """
     for offset in range(first.year * 12 + first.month - 1, last.year * 12 + last.month):
         year, month = divmod(offset, 12)
         yield f"{year:04}-{month + 1:02}"
 
 
 def profile_cpih(path):
-    """Profile the mixed metadata and observation layout and return valid months."""
+    """Return a CPIH quality report and valid monthly values keyed by YYYY-MM.
+
+    The CSV at ``path`` mixes metadata, annual, quarterly and monthly rows.
+    Keep monthly values as lists so duplicate months remain visible instead of
+    silently overwriting the observation that a transaction would join to.
+    """
     columns = Columns(["label", "value"])
     data = Columns(["period", "index"], {"index": decimal})
     metadata, monthly, by_frequency = {}, {}, {}
@@ -236,7 +292,11 @@ def profile_cpih(path):
 
 
 def price_summary(prices):
-    """Compute exact nearest-rank percentiles and the average from frequencies."""
+    """Return nearest-rank percentiles and a two-decimal mean from price counts.
+
+    ``prices`` maps integer prices to row frequencies. Cumulative counts preserve
+    every sale's weight without expanding one list entry per transaction.
+    """
     total = prices.total()
     if not total:
         return {}
@@ -245,21 +305,32 @@ def price_summary(prices):
     seen = 0
     for value, count in sorted(prices.items()):
         seen += count
-        while targets and seen >= next(iter(targets.values())):
-            result[f"p{next(iter(targets))}"] = value
-            targets.pop(next(iter(targets)))
+        while targets:
+            percentile = next(iter(targets))
+            if seen < targets[percentile]:
+                break
+            result[f"p{percentile}"] = value
+            del targets[percentile]
     return result
 
 
 def profile_property(path, monthly, expected_year):
-    """Profile the headerless property file and count transactions by join key."""
+    """Return a property report, postcode row counts and missing-CPIH counts.
+
+    Read the headerless file at ``path`` against ``expected_year`` and the valid
+    month keys in ``monthly``. Report questionable data rather than filtering it
+    out, so the profile explains what cleaning and joins will need to handle.
+    """
     columns = Columns(PROPERTY_FIELDS, {"price": integer, "transfer_date": transfer_date})
     keys, prices, issues, months = Keys(), Counter(), Counter(), Counter()
     postcodes, raw_postcodes, missing_cpi_by_key = Counter(), set(), Counter()
     codes = {PROPERTY_FIELDS[index]: Counter() for index in PROPERTY_CODES}
 
     def id_key(row):
-        """Canonicalize a valid UUID, keeping unexpected source identifiers visible."""
+        """Return canonical UUID bytes or the original invalid identifier text.
+
+        UUID spelling differences must not hide duplicate transaction IDs.
+        """
         try:
             return UUID(row[0]).bytes
         except ValueError:
@@ -301,6 +372,7 @@ def profile_property(path, monthly, expected_year):
                     issues["postcode_noncanonical_format"] += row[3] != f"{postcode[:-3]} {postcode[-3:]}"
     exact = 0
     if keys.repeated:
+        # Re-read only when needed; full rows are stored only for duplicate IDs.
         with path.open(encoding="utf-8-sig", newline="") as stream:
             exact = exact_duplicates(csv.reader(stream, strict=True), id_key, keys.repeated)
     return {
@@ -321,12 +393,21 @@ def profile_property(path, monthly, expected_year):
 
 
 def postcode_rows(archive):
-    """Open the official UK-wide CSV member as a newline-aware text stream."""
+    """Return a newline-aware UTF-8/BOM text stream for the national ZIP member.
+
+    The caller closes the returned stream. Opening inside the ZIP avoids an
+    extra extracted copy of the large national CSV during profiling.
+    """
     return io.TextIOWrapper(archive.open(POSTCODE_MEMBER), encoding="utf-8-sig", newline="")
 
 
 def profile_postcodes(archive, property_keys):
-    """Profile the UK file and retain join multiplicity for observed property keys."""
+    """Return a postcode report and UK, England/Wales, current and ended counts.
+
+    ``archive`` is the official ZIP; ``property_keys`` contains normalized sale
+    postcode keys. Retain lookup multiplicities only for those keys so join
+    inflation can be measured without materializing the joined source rows.
+    """
     parsers = dict.fromkeys(("east1m", "north1m", "gridind", "usrtypind", "imd20ind"), integer)
     parsers.update(dict.fromkeys(("lat", "long"), decimal))
     parsers.update(dict.fromkeys(("dointr", "doterm"), year_month))
@@ -408,7 +489,12 @@ def profile_postcodes(archive, property_keys):
 
 
 def join_counts(left, right):
-    """Count matching source rows, distinct keys and hypothetical join output."""
+    """Return join coverage and output sizes from key-to-row-count mappings.
+
+    Matching keys contribute left_count * right_count rows to an inner join.
+    Blank keys are treated as missing, preventing blank-to-blank false matches.
+    This exposes duplicate lookup rows that could multiply sales after a join.
+    """
     matched = inner = multi_rows = multi_keys = many_many_keys = 0
     for key, count in left.items():
         multiplicity = right.get(key, 0) if key else 0
@@ -432,7 +518,11 @@ def join_counts(left, right):
 
 
 def run(raw_dir):
-    """Verify local snapshots and compute aggregate profiles without writing raw data."""
+    """Verify raw_dir snapshots against their manifest and return all profiles.
+
+    Size and checksum checks tie each result to the acquired source bytes.
+    Relationship counts estimate join coverage and multiplication before loading.
+    """
     manifest = json.loads((raw_dir / "manifest.json").read_text(encoding="utf-8"))
     snapshots = {}
     for source in (PROPERTY_2025, CPIH, POSTCODES):
@@ -446,6 +536,7 @@ def run(raw_dir):
     with ZipFile(raw_dir / POSTCODES.path) as archive:
         post, matched, ew, current, terminated = profile_postcodes(archive, property_keys)
     monthly_counts = prop["months"].copy()
+    # Keep invalid dates in the denominator so match percentages cover all rows.
     monthly_counts[""] = prop["rows"] - monthly_counts.total()
     relationships = {
         "postcode_uk": join_counts(property_keys, matched),
@@ -462,7 +553,10 @@ def run(raw_dir):
 
 
 def main(argv=None):
-    """Read local snapshots and write aggregate JSON to standard output."""
+    """Print aggregate JSON for CLI arguments and return 0 or a failure status.
+
+    ``argv`` permits explicit test arguments; None reads the process command line.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
     args = parser.parse_args(argv)

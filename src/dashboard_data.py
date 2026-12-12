@@ -1,4 +1,15 @@
-"""Read and verify the compact data served by the local dashboard."""
+"""Keep the dashboard's database and exported reports on the same release.
+
+The app reads small, precomputed results rather than rebuilding the full
+analysis on every click. Before serving them, it compares the database's selected
+source identities and national results with the locally registered fingerprints.
+It also checks the bytes of each exported report. Changed or missing evidence
+stops the app from silently presenting a mixture of releases.
+
+``--publish-existing`` registers outputs after business validation. ``--check``
+only reads and verifies them. A fingerprint detects a change in recorded bytes;
+it is not a publisher's digital signature or a scan of every underlying fact row.
+"""
 
 import argparse
 import hashlib
@@ -25,36 +36,44 @@ LOW_VOLUME = 30
 
 
 class DashboardDataError(Exception):
-    """Signal that the approved analytical data cannot be served."""
+    """Carry a safe, actionable setup message to the CLI or dashboard."""
 
 
 def digest(content):
-    """Return a SHA-256 fingerprint for data or metadata bytes."""
+    """Fingerprint exact bytes so a replaced file cannot reuse an old release."""
     return hashlib.sha256(content).hexdigest()
 
 
 def read_live():
-    """Read snapshot identity and the national cache in one read-only transaction."""
+    """Read selected sources, inflation metadata and national rows consistently.
+
+    Repeatable read keeps all three queries on one database snapshot. The reader
+    account and read-only transaction provide separate safeguards against writes;
+    a short timeout prevents an interactive request from waiting indefinitely.
+    """
     try:
         with connect_dashboard() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             connection.execute("SELECT set_config('statement_timeout', %s, TRUE)", ("5s",))
             verify_target(connection)
             snapshots = connection.execute("""
-                SELECT p.sale_year, p.slot, s.source_key, s.sha256
-                FROM analytics.approved_property_snapshot p
-                JOIN core.source_file s USING (source_file_id)
-                ORDER BY p.sale_year, p.slot
+                SELECT approved.sale_year, approved.slot, source.source_key, source.sha256
+                FROM analytics.approved_property_snapshot AS approved
+                JOIN core.source_file AS source USING (source_file_id)
+                ORDER BY approved.sale_year, approved.slot
             """).fetchall()
             reference = connection.execute("""
-                SELECT g.source_key, g.sha256, g.release_label,
-                       c.source_key, c.sha256, c.release_label,
-                       r.reference_month::text, i.index_value::text
-                FROM analytics.reference_release r
-                JOIN core.source_file g ON g.source_file_id = r.geography_source_file_id
-                JOIN core.source_file c ON c.source_file_id = r.cpih_source_file_id
-                JOIN core.dim_inflation i
-                  ON (i.source_file_id, i.month_start) = (c.source_file_id, r.reference_month)
+                SELECT geography_file.source_key, geography_file.sha256, geography_file.release_label,
+                       inflation_file.source_key, inflation_file.sha256, inflation_file.release_label,
+                       policy.reference_month::text, inflation.index_value::text
+                FROM analytics.reference_release AS policy
+                JOIN core.source_file AS geography_file
+                  ON geography_file.source_file_id = policy.geography_source_file_id
+                JOIN core.source_file AS inflation_file
+                  ON inflation_file.source_file_id = policy.cpih_source_file_id
+                JOIN core.dim_inflation AS inflation
+                  ON (inflation.source_file_id, inflation.month_start)
+                     = (inflation_file.source_file_id, policy.reference_month)
             """).fetchone()
             national = execute_report(connection, "national")["rows"]
     except ConfigurationError as error:
@@ -66,6 +85,7 @@ def read_live():
             "Restore the matching team database backup. See docs/team_setup.md."
         ) from error
     except (psycopg.Error, OSError) as error:
+        # Driver errors can contain connection details. Show only our own message.
         raise DashboardDataError("Could not read the local analytical database. Check PostgreSQL and the local configuration for dashboard_reader.") from error
     if not snapshots or not reference or not national:
         raise DashboardDataError("The database is missing its analytical release or national cache.")
@@ -73,35 +93,55 @@ def read_live():
 
 
 def live_signature(live):
-    """Fingerprint the selected input identities and every served national value."""
+    """Make the same fingerprint for the same source identities and national values.
+
+    Sorting dictionary keys makes serialization independent of insertion order.
+    SQL query ordering still matters for the rows inside the lists and tuples.
+    """
     return digest(json.dumps(live, sort_keys=True).encode())
 
 
 def read_json(path):
-    """Load one existing local evidence file."""
+    """Read existing evidence without generating a substitute for a missing file."""
     return json.loads(path.read_bytes())
 
 
 def evidence_paths():
-    """List the exact evidence files used by the dashboard release."""
-    return {**{name: REPORT_DIR / f"{name}.json" for name in REPORTS},
-            "profile": PROFILE, "audit": AUDIT}
+    """Keep one inventory shared by publication, checking and app loading."""
+    paths = {}
+    for name in REPORTS:
+        paths[name] = REPORT_DIR / f"{name}.json"
+    paths["profile"] = PROFILE
+    paths["audit"] = AUDIT
+    return paths
 
 
 def publish_existing():
-    """Register the existing verified exports against their historical source plan."""
+    """Validate existing reports before recording a local release registration.
+
+    The historical plan pins source files by checksum. Each whole annual file has
+    slot 0; a split year has slots 1 and 2. Matching those identities prevents
+    exports from one file selection being registered against another database.
+    """
     live = read_live()
     sources, manifest = selected_inputs(read_json(PLAN))
-    expected = sorted(
-        (int(source.release), 1 if source.path.endswith("-part1.csv")
-         else 2 if source.path.endswith("-part2.csv") else 0,
-         source.path, manifest[source.path]["sha256"])
-        for source in sources
-    )
+    expected = []
+    for source in sources:
+        slot = 0
+        if source.path.endswith("-part1.csv"):
+            slot = 1
+        elif source.path.endswith("-part2.csv"):
+            slot = 2
+        expected.append((int(source.release), slot, source.path, manifest[source.path]["sha256"]))
+    expected.sort()
+
     reference = live["reference"]
+    # These slices follow the geography and inflation columns in read_live().
+    selected_geography = reference[:2]
+    selected_inflation = reference[3:5]
     if live["snapshots"] != expected or (
-        reference[:2] != (POSTCODES.path, manifest[POSTCODES.path]["sha256"])
-        or reference[3:5] != (CPIH.path, manifest[CPIH.path]["sha256"])
+        selected_geography != (POSTCODES.path, manifest[POSTCODES.path]["sha256"])
+        or selected_inflation != (CPIH.path, manifest[CPIH.path]["sha256"])
     ):
         raise DashboardDataError("The live source selection differs from the historical inputs.")
     payloads = {name: path.read_bytes() for name, path in evidence_paths().items()}
@@ -110,35 +150,52 @@ def publish_existing():
     differences = validate(reports, evidence["profile"])
     if live["national"] != reports["national"] or differences:
         raise DashboardDataError(f"National cache or business validation mismatch. {differences}")
+    combined_sales = sum(row["transaction_count"] for row in reports["national"]
+                         if row["population"] == "ALL")
     coverage = evidence["audit"]["coverage"]["rows"]
-    if (len(coverage) != 1 or coverage[0][1] != sum(
-        row["transaction_count"] for row in reports["national"] if row["population"] == "ALL"
-    ) or coverage[0][4] != reference[-1]):
+    coverage_matches = False
+    if len(coverage) == 1:
+        # The audit row stores total sales at position 1 and the CPIH index at 4.
+        coverage_matches = coverage[0][1] == combined_sales and coverage[0][4] == reference[-1]
+    if not coverage_matches:
         raise DashboardDataError("The coverage audit differs from the national cache or CPIH reference.")
+
+    file_hashes = {}
+    file_timestamps = {}
+    for name, path in evidence_paths().items():
+        file_hashes[name] = digest(payloads[name])
+        # These are local file modification times, not publisher release dates.
+        modified_at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        file_timestamps[name] = modified_at.isoformat(timespec="seconds")
     write_json(RELEASE, {
         "signature": live_signature(live),
         "published_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "files": {name: digest(content) for name, content in payloads.items()},
-        "computed_at": {name: datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
-                        for name, path in evidence_paths().items()},
+        "files": file_hashes,
+        "computed_at": file_timestamps,
     })
 
 
 @st.cache_data(max_entries=4, show_spinner=False)
 def decode_evidence(contents):
-    """Reuse parsed, structurally checked evidence while its bytes remain unchanged."""
+    """Cache parsing by file bytes so replacing a file invalidates its cached value.
+
+    Basic shape checks turn unreadable evidence into an actionable message before
+    a page tries to use it. Business reconciliation happens during publication.
+    """
     evidence = {}
     for name, content in contents.items():
         try:
             value = json.loads(content)
             if not isinstance(value, dict):
                 raise ValueError("Expected a JSON object")
-            if name in REPORTS and (not isinstance(value["rows"], list)
-                                    or any(not isinstance(row, dict) for row in value["rows"])):
-                raise ValueError("Invalid report rows")
-            if name == "profile" and (not isinstance(value["years"], dict)
-                                      or not isinstance(value["payloads"]["cross_file_distinct_keys"], int)):
-                raise ValueError("Invalid profile evidence")
+            if name in REPORTS:
+                rows = value["rows"]
+                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    raise ValueError("Invalid report rows")
+            if name == "profile":
+                if (not isinstance(value["years"], dict)
+                        or not isinstance(value["payloads"]["cross_file_distinct_keys"], int)):
+                    raise ValueError("Invalid profile evidence")
             if name == "audit":
                 coverage = value["coverage"]["rows"]
                 if (not isinstance(coverage, list) or len(coverage) != 1
@@ -155,7 +212,7 @@ def decode_evidence(contents):
 
 
 def local_path(path):
-    """Describe a project file without exposing a machine-specific parent path."""
+    """Use portable error paths instead of exposing a person's parent directories."""
     try:
         return path.relative_to(ROOT).as_posix()
     except ValueError:
@@ -163,17 +220,24 @@ def local_path(path):
 
 
 def read_local_release():
-    """Read the registered runtime package without requiring original raw inputs."""
+    """Check the complete runtime package before a page consumes any report.
+
+    Serving an already registered release needs the compact evidence, not all raw
+    downloads. Distinguish a missing registration from a missing data package:
+    the publish command can create the former but cannot manufacture the latter.
+    """
     paths = evidence_paths()
-    payloads, missing, unreadable = {}, [], []
-    for name, path in {"release": RELEASE, **paths}.items():
+    locations = {"release": RELEASE, **paths}
+    payloads = {}
+    missing = []
+    unreadable = []
+    for name, path in locations.items():
         try:
             payloads[name] = path.read_bytes()
         except FileNotFoundError:
             missing.append(name)
         except OSError:
             unreadable.append(name)
-    locations = {"release": RELEASE, **paths}
     problems = []
     if missing == ["release"] and not unreadable:
         problems.append(
@@ -196,10 +260,11 @@ def read_local_release():
         raise DashboardDataError("\n".join(problems))
     try:
         release = json.loads(payloads.pop("release"))
+        if not isinstance(release, dict):
+            raise ValueError("Expected a registration object")
         hashes = release["files"]
         timestamps = release["computed_at"]
-        if (not isinstance(release, dict) or not isinstance(hashes, dict)
-                or not isinstance(timestamps, dict) or set(hashes) != set(paths)
+        if (not isinstance(hashes, dict) or not isinstance(timestamps, dict) or set(hashes) != set(paths)
                 or set(timestamps) != set(paths)):
             raise ValueError("Invalid registration fields")
         for value in (release["signature"], *hashes.values()):
@@ -219,7 +284,7 @@ def read_local_release():
 
 
 def verify_release(live, release, contents, evidence):
-    """Reject a changed live release or any changed evidence bytes."""
+    """Stop serving mixed releases when either recorded database values or files change."""
     if release["signature"] != live_signature(live):
         raise DashboardDataError("The selected source release or national cache changed. Ask the team to verify and refresh the dashboard release.")
     if release["files"] != {name: digest(content) for name, content in contents.items()}:
@@ -228,13 +293,17 @@ def verify_release(live, release, contents, evidence):
 
 
 def load_release():
-    """Check live and local identities on each interaction before displaying results."""
+    """Recheck release identity on every rerun, even when JSON parsing is cached."""
     release, contents, evidence = read_local_release()
     return verify_release(read_live(), release, contents, evidence)
 
 
 def check_release():
-    """Report independent local-file and database problems without changing either."""
+    """Collect file and connection problems so setup can fix both in one pass.
+
+    Unlike publication, this path performs no writes. Checking the database even
+    after a file error helps a clean clone reveal all of its missing prerequisites.
+    """
     problems = []
     try:
         release, contents, evidence = read_local_release()
@@ -250,7 +319,12 @@ def check_release():
 
 
 def main(argv=None):
-    """Check the local dashboard setup or register reviewed analytical outputs."""
+    """Choose an explicit read-only check or registration of reviewed outputs.
+
+    Requiring one mode avoids accidentally publishing a release when a learner
+    only intended to inspect setup. The return code lets shell scripts stop on
+    failure before starting the dashboard.
+    """
     parser = argparse.ArgumentParser(description=main.__doc__)
     operations = parser.add_mutually_exclusive_group(required=True)
     operations.add_argument("--check", action="store_true", help="Check local files and the live release without writing")

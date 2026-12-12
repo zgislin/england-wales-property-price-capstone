@@ -1,4 +1,8 @@
-"""Check parsing, duplicates and join arithmetic on small local fixtures."""
+"""Protect source-quality and join arithmetic using small local CSV/ZIP fixtures.
+
+The cases deliberately retain malformed values and duplicate keys so a profile
+cannot accidentally hide quality issues by filtering or overwriting them.
+"""
 
 import csv
 from collections import Counter
@@ -13,12 +17,13 @@ from src.profile import (
 
 
 def write_rows(path, rows):
-    """Write UTF-8 CSV rows for a test."""
+    """Write supplied rows as newline-aware UTF-8 CSV at a temporary test path."""
     with path.open("w", encoding="utf-8", newline="") as stream:
         csv.writer(stream).writerows(rows)
 
 
 def test_missing_and_invalid_values_are_counted():
+    """Separate blank text from invalid numbers and reject shifted CSV columns."""
     columns = Columns(["amount"], {"amount": integer})
     columns.add([["  "], ["nonnumeric"], ["20"], ["10"], ["20"]])
     assert columns.result()["fields"]["amount"] == {
@@ -30,6 +35,7 @@ def test_missing_and_invalid_values_are_counted():
 
 
 def test_cpih_counts_month_gaps_duplicates_and_metadata(tmp_path):
+    """Keep duplicate months visible and report gaps without treating metadata as data."""
     path = tmp_path / "index.csv"
     write_rows(path, [
         ["Title", "CPIH"], ["CDID", "L522"], ["Important notes", ""],
@@ -45,6 +51,7 @@ def test_cpih_counts_month_gaps_duplicates_and_metadata(tmp_path):
 
 
 def test_duplicate_ids_and_exact_property_rows_are_separate(tmp_path):
+    """A changed row with a reused ID is a key conflict, not an exact duplicate."""
     path = tmp_path / "property.csv"
     row = ["{42C129E4-C259-60A9-E063-4804A8C0C25D}", "100", "2025-01-01 00:00",
            " sw1a 1aa ", "D", "N", "F", "1", "", "STREET", "", "TOWN", "DIST", "COUNTY", "A", "A"]
@@ -63,6 +70,7 @@ def test_duplicate_ids_and_exact_property_rows_are_separate(tmp_path):
 
 
 def test_postcode_formats_and_current_terminated_multiplicity(tmp_path):
+    """Normalize postcode padding while retaining current/ended lookup multiplicity."""
     path = tmp_path / "directory.zip"
     with ZipFile(path, "w") as archive:
         archive.writestr(POSTCODE_MEMBER, (
@@ -80,6 +88,7 @@ def test_postcode_formats_and_current_terminated_multiplicity(tmp_path):
 
 
 def test_join_counts_null_unmatched_and_many_to_many():
+    """Blank keys never match, while repeated keys multiply hypothetical join rows."""
     assert postcode_key(" sw1a\t1aa ") == "SW1A1AA"
     result = join_counts({"A": 3, "B": 2, "C": 1, "": 4}, {"A": 2, "B": 1, "": 9})
     assert result["matched_rows"] == 5
@@ -91,5 +100,6 @@ def test_join_counts_null_unmatched_and_many_to_many():
 
 
 def test_price_distribution_uses_frequencies():
+    """Repeated prices must carry their full row weight in percentiles and the mean."""
     result = price_summary(Counter({10: 2, 20: 1, 100: 1}))
     assert (result["p50"], result["p99"], result["mean"]) == (10, 100, 35)

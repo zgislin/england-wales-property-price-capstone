@@ -1,4 +1,7 @@
 -- Register an immutable file snapshot before staging any of its rows.
+-- A URL can change: the checksum distinguishes revisions of the same source key.
+-- The identity key keeps downstream foreign keys small; UNIQUE prevents loading
+-- the identical dataset/key/checksum snapshot twice while allowing revised files.
 CREATE TABLE core.source_file (
     source_file_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     dataset TEXT NOT NULL,

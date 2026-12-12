@@ -15,7 +15,7 @@ The archive listing identified the expected database and data sections. A full d
 
 ## What the backup contains
 
-A logical backup records the database objects and data needed to reconstruct PostgreSQL, including schemas, tables, functions, indexes, constraints, data and the materialized national cache. The original CSV and ZIP files are the inputs. They cannot restore ingestion state, constraints or analytical objects by themselves. Keep those inputs, their manifest and the release evidence separately. The dashboard needs the matching JSON files as well as the database. [Full release evidence list](team_setup.md)
+A logical backup records the database objects and data needed to reconstruct PostgreSQL, including schemas, tables, functions, indexes, constraints, data and the materialized national cache. The original CSV and ZIP files are the inputs. They cannot restore ingestion state, constraints or analytical objects by themselves. Keep those inputs, their manifest and the release evidence separately. The dashboard needs the matching JSON files as well as the database, including `data/historical/business_analysis/property_rankings.json` for **Top 10 rankings**. That local cache is outside the PostgreSQL dump; copy the release-matching file or rebuild it after registering the restored release. [Full release evidence list and refresh command](team_setup.md)
 
 ## Backup method and capacity
 

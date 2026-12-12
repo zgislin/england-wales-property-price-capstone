@@ -9,9 +9,25 @@ $capstoneTestTemp = Join-Path $env:TEMP ('capstone-dashboard-pytest-' + [guid]::
 python -m pytest -q -s -p no:cacheprovider --basetemp $capstoneTestTemp
 ```
 
-The final executive layout run on 2 December 2026 passed **53 tests** in 13.48 seconds. This includes the 45 pipeline and database tests and eight dashboard tests. The live test also checks Select All, Clear All, endpoint coverage labels and low-volume warnings. A chart test verifies that endpoint-only charts render separate points while annual charts connect observed years. Run the app test alone with the same environment variables and add `tests/test_dashboard.py -k live_pages` to the command.
+The executive layout run on 2 December 2026 passed **53 tests** in 13.48 seconds. This historical result covered the 45 pipeline and database tests and eight dashboard tests available then; it predates the current home-search, market-map and top-ten additions. The live navigation test also checks Select All, Clear All, endpoint coverage labels and low-volume warnings. A chart test verifies that endpoint-only charts render separate points while annual charts connect observed years. Run the app test alone with the same environment variables and add `tests/test_dashboard.py -k live_pages` to the command.
 
 Tests cover year and population rules, decimal growth and currency rendering, chart data and empty selections, the low-volume threshold, connection errors, cache isolation and invalidation, and live page navigation against the PostgreSQL release. The app server returned HTTP 200 on loopback, passed its health check, and delivered all seven national metric elements over its WebSocket. Page and filter assertions ran in Streamlit AppTest. Browser rendering and accessibility were outside the automated measurements.
+
+## Top 10 rankings checks
+
+The full suite on 12 December 2026 passed **138 tests in 26.32 seconds**, with both live-test flags enabled. The prepared ranking cache reconciled **30,590,221 eligible residential records** across 1995–2025. The app homepage and health endpoint also returned HTTP 200 after restart.
+
+The standard suite uses small temporary cache files and mocked display results to check release matching, missing-cache guidance, visible flat/unit identities, numeric sale counts and switching between Category A and the combined population. The opt-in SQL fixture checks the actual grouping and ranking query with synthetic sales in a read-only, rolled-back transaction. It includes excluded property types and addresses, repeated records, percentage-versus-pound ordering, tied values and ambiguous endpoint dates.
+
+Before running the full-release dashboard checks, restore the matching `data/historical/business_analysis/property_rankings.json` with the other evidence. If it is absent or belongs to a different release, an administrator must prepare it with `python -m src.property_rankings --refresh` after the core release is registered. This is a separate maintenance build; `src.dashboard_data --check` does not create or validate the ranking cache. See [team setup](team_setup.md).
+
+The live top-ten test compares all four displayed tables with the compact cache for both populations. It checks row counts against the cached supporting totals, the ten-row limit, complete address identities, deterministic tied order, recorded dates and positive pound-gain arithmetic. It blocks the maintenance database connection so opening the page cannot trigger a raw-sales rebuild. On macOS or Linux, run that check alone with:
+
+```sh
+CAPSTONE_TEST_DASHBOARD=1 .venv/bin/python -m pytest -q tests/test_dashboard.py -k live_top_rankings
+```
+
+The live navigation test also opens **Top 10 rankings**, so it needs the prepared cache even when the targeted top-ten test is not selected.
 
 ## Data checks
 

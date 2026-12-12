@@ -1,4 +1,8 @@
-"""Verify historical source exclusivity, preservation and cross-file profiling."""
+"""Protect complete historical selection and serial/parallel duplicate evidence.
+
+All inputs are temporary fixtures: no historical files are downloaded and no
+database is needed to validate selection, preservation or aggregation behavior.
+"""
 
 import csv
 from unittest.mock import Mock
@@ -14,12 +18,13 @@ HOST = PROPERTY_2025.url.rsplit("/", 1)[0]
 
 
 def source(year, part=""):
-    """Build a test catalogue entry for a whole year or split part."""
+    """Return an official-shaped Source fixture for a year and optional part suffix."""
     name = f"pp-{year}{part}.csv"
     return Source(f"{HOST}/{name}", f"price_paid/{name}", "price_paid", str(year))
 
 
 def test_snapshot_selection_requires_exclusive_complete_coverage():
+    """Require every planned year exactly once, with whole files or complete pairs."""
     selection = [source(year) for year in range(1995, 2026)]
     validate_selection(selection)
     split = [source(1995, "-part1"), source(1995, "-part2"), *selection[1:]]
@@ -30,6 +35,7 @@ def test_snapshot_selection_requires_exclusive_complete_coverage():
 
 
 def test_existing_unverified_file_is_preserved(tmp_path):
+    """Historical preservation must fail before overwriting an unverified local file."""
     destination = tmp_path / PROPERTY_2025.path
     destination.parent.mkdir()
     destination.write_bytes(b"existing local data")
@@ -41,6 +47,7 @@ def test_existing_unverified_file_is_preserved(tmp_path):
 
 
 def test_multiple_years_and_overlapping_split_records(tmp_path):
+    """Find cross-file overlap and give identical results across profiling workers."""
     first = ["{42C129E4-C259-60A9-E063-4804A8C0C25D}", "100", "1995-06-01 00:00",
              "SW1A 1AA", "D", "N", "F", "1", "", "", "", "", "", "", "A", "A"]
     second = first.copy()

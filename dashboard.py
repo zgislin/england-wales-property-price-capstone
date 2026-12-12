@@ -1,4 +1,13 @@
-"""Streamlit entry point for the property market dashboard."""
+"""Display the approved property-price release as a Streamlit application.
+
+Streamlit reruns this file when a visitor changes a control. main() therefore
+verifies the release before passing its small result sets to the page functions.
+The page functions choose rows and present results; the loaders and analytical
+SQL are responsible for preparing and validating the underlying data.
+
+Read this file from main() into the selected page, then follow its helpers.
+Widget keys keep unrelated filters separate when visitors move between pages.
+"""
 
 import logging
 from math import ceil
@@ -15,10 +24,11 @@ from src.business_validation import growth
 from src import postcode_analysis as postcode
 from src import property_sales
 from src import market_map
+from src import rankings_view
 
 TITLE = "England & Wales Property Market Intelligence"
 PAGES = ("National overview", "Regions and countries", "Property types",
-         "Postcode exploration", "Housing market map", "Data quality and methodology")
+         "Postcode exploration", "Housing market map", "Top 10 rankings", "Data quality and methodology")
 LOG = logging.getLogger(__name__)
 LAYOUT = """
 <style>
@@ -34,14 +44,22 @@ h2 {font-size: clamp(1.35rem, 2vw, 1.8rem); padding-block: .3rem;}
 
 
 def export_table(frame, name):
-    """Show compact results and offer the same rows in an Excel-friendly CSV."""
+    """Download exactly the displayed rows so the export matches the active view.
+
+    UTF-8 with a byte-order mark helps spreadsheet programs recognise pound
+    symbols and other non-ASCII characters when opening the CSV directly.
+    """
     st.dataframe(frame, hide_index=True, width="stretch")
     st.download_button("Download table (.csv)", frame.to_csv(index=False).encode("utf-8-sig"),
                        f"{name}.csv", "text/csv", key=name)
 
 
 def period(rows, key, container=st):
-    """Offer only years supported by the current view and population."""
+    """Offer observed years and prevent an end year earlier than the start.
+
+    Each page supplies its own key so Streamlit does not reuse another page's
+    filter state. Options come from the supplied rows, not an assumed calendar.
+    """
     years = sorted({row["sale_year"] for row in rows})
     left, right = container.columns(2)
     start = left.selectbox("Start year", years, key=f"{key}_start")
@@ -51,7 +69,7 @@ def period(rows, key, container=st):
 
 
 def show_trend(rows, measures, *, grouped=False, endpoints=False):
-    """Render a price chart when the active filters return values."""
+    """Handle an empty selection explicitly instead of drawing a misleading chart."""
     points = price_points(rows, measures, grouped=grouped)
     if points.empty:
         st.info("No price observations are available for these filters.")
@@ -60,18 +78,67 @@ def show_trend(rows, measures, *, grouped=False, endpoints=False):
 
 
 def context(period_label, population, price_basis, coverage):
-    """Keep the analytical scope visible alongside the findings."""
+    """Keep period, population and price basis beside results to prevent mixed comparisons."""
     st.caption(f"{period_label}  ·  {POPULATIONS[population]}  ·  {price_basis}  ·  {coverage}")
 
 
 def metrics(*cards):
-    """Display a compact set of comparable metrics with plain-language labels."""
+    """Render each (label, value, explanation) card with its own supporting help text."""
     for panel, (label, value, explanation) in zip(st.columns(len(cards), gap="small"), cards):
         panel.metric(label, value, help=explanation, border=True)
 
 
-def national(rows, population):
-    """Show national prices, sales, and movements for the selected period."""
+def national_comparison(rows, population, year, title, colour):
+    """Use each group's published median for the exact requested year and population.
+
+    The compact exports do not cover every population/year combination. Show a
+    coverage message rather than borrowing a different year's values. Unknown
+    or small groups stay out of these headline comparisons.
+    """
+    st.subheader(title)
+    st.caption(f"{year} · {POPULATIONS[population]} · Real median in March 2026 pounds")
+    published = [row for row in rows if row["population"] == population]
+    matching = [row for row in published if row["sale_year"] == year]
+    if not matching:
+        years = ", ".join(str(value) for value in sorted({row["sale_year"] for row in published}))
+        st.info(f"No published comparison is available for {year} and {POPULATIONS[population]}. "
+                f"Published years: {years or 'none'}.")
+        return
+    eligible = [
+        row for row in matching
+        if row["group_key"] is not None and row["group_name"]
+        and row["median_real_gbp"] is not None and row["transaction_count"] >= LOW_VOLUME
+    ]
+    if not eligible:
+        st.info(f"No known groups have at least {LOW_VOLUME} sales for this comparison.")
+        return
+    frame = pd.DataFrame({
+        "Group": row["group_name"], "Real median (£)": float(row["median_real_gbp"]),
+        "Sales": row["transaction_count"],
+    } for row in eligible).sort_values("Real median (£)")
+    figure = px.bar(frame, x="Real median (£)", y="Group", orientation="h",
+                    color_discrete_sequence=[colour], custom_data=["Sales"])
+    figure.update_traces(
+        hovertemplate=f"<b>%{{y}}</b> · {year}<br>Real median £%{{x:,.2f}}"
+                      "<br>%{customdata[0]:,d} sales<extra></extra>",
+    )
+    figure.update_xaxes(title=None, tickprefix="£", tickformat=",.0f")
+    figure.update_yaxes(title=None, automargin=True)
+    st.plotly_chart(style(figure, height=340), width="stretch")
+    omitted = len(matching) - len(eligible)
+    if omitted:
+        st.caption(f"{omitted} unknown or low-volume groups are omitted. "
+                   f"Comparisons require at least {LOW_VOLUME} sales per group.")
+
+
+def national(rows, population, evidence):
+    """Build the landing overview from national rows and verified comparison exports.
+
+    Growth uses the visitor's endpoint medians. CPIH coverage comes from the
+    full-release audit, so its caption explicitly states that different scope.
+    A regional or property-type median is used as published, never averaged to
+    replace the national median.
+    """
     st.header("National overview")
     available = annual_rows(rows, population)
     start, end = period(available, f"national_{population}", st.sidebar)
@@ -82,12 +149,42 @@ def national(rows, population):
     real_change = growth(last["median_real_gbp"], first["median_real_gbp"]) if start != end else None
     nominal_change = growth(last["median_nominal_gbp"], first["median_nominal_gbp"]) if start != end else None
     selected_count = sum(row["transaction_count"] for row in selected)
-    if real_change is not None:
-        st.markdown(f"**Real median change {percentage(real_change)}** over the selected period, "
-                    f"from {pounds(first['median_real_gbp'])} to {pounds(last['median_real_gbp'])}. "
-                    f"Nominal median change {percentage(nominal_change)}.")
+    # The audit has one complete-release row: total sales, then CPIH matches.
+    _, audited_sales, matched_cpih, *_ = evidence["audit"]["coverage"]["rows"][0]
+    full_years = sorted({row["sale_year"] for row in rows})
+    full_period = f"{full_years[0]}–{full_years[-1]}"
+    metrics(
+        ("Real price growth", percentage(real_change),
+         f"Change in the national real median from {pounds(first['median_real_gbp'])} in {start} "
+         f"to {pounds(last['median_real_gbp'])} in {end}, for {POPULATIONS[population]}. "
+         "Select two different years to compare growth."),
+        ("CPIH coverage", f"{matched_cpih/audited_sales:.2%}",
+         f"Share of all {audited_sales:,} sales in the full {full_period} release with a matching "
+         "sale-month CPIH index. Covers Categories A and B and does not change with the filters."),
+    )
+    st.caption(f"CPIH coverage: full {full_period} release, Categories A and B "
+               f"({matched_cpih:,} of {audited_sales:,} sales).")
+    st.subheader("Historical property price trends")
+    points = price_points(selected, ("nominal", "real"))
+    if points.empty:
+        st.info("No price observations are available for these filters.")
     else:
-        st.markdown(f"**{last['transaction_count']:,} sales in {end}** at the selected reporting population.")
+        figure = trend(points)
+        figure.update_layout(height=350)
+        st.plotly_chart(figure, width="stretch")
+    if nominal_change is not None:
+        st.caption(f"{start}–{end} nominal median change: {percentage(nominal_change)}. "
+                   "Real prices adjust each sale for inflation before calculating the median.")
+
+    region_panel, property_panel = st.columns(2, gap="large")
+    with region_panel:
+        national_comparison(evidence["region"]["rows"], population, end, "Regional comparison", "#087F83")
+    with property_panel:
+        property_rows = [row for row in evidence["country_type"]["rows"]
+                         if row["reporting_level"] == "property_type"]
+        national_comparison(property_rows, population, end, "Property types", "#233B63")
+
+    st.subheader("Sales and prices")
     metrics(
         (f"{end} real median", pounds(last["median_real_gbp"]), "Median sale price in March 2026 pounds."),
         (f"{end} nominal median", pounds(last["median_nominal_gbp"]), "Median of recorded sale prices."),
@@ -96,21 +193,20 @@ def national(rows, population):
     )
     volume = pd.DataFrame({"Year": [row["sale_year"] for row in selected],
                            "Sales": [row["transaction_count"] for row in selected]})
-    price_panel, volume_panel = st.columns([3, 2])
-    with price_panel:
-        st.subheader("Median sale price")
-        show_trend(selected, ("nominal", "real"))
-    with volume_panel:
-        st.subheader("Transaction volume")
+    with st.expander("Transaction volume"):
         figure = px.bar(volume, x="Year", y="Sales", color_discrete_sequence=["#087F83"])
         figure.update_traces(hovertemplate="%{x}<br>%{y:,d} sales<extra></extra>")
         figure.update_xaxes(tickformat="d")
         st.plotly_chart(style(figure, ",d"), width="stretch")
-    yoy = pd.DataFrame([
-        {"Year": row["sale_year"], "Series": PRICE_LABELS[measure], "Growth (%)": float(value)}
-        for row in selected for measure in PRICE_LABELS
-        if (value := row[f"{measure}_yoy_pct"]) is not None
-    ])
+    growth_rows = []
+    for row in selected:
+        for measure, label in PRICE_LABELS.items():
+            yearly_change = row[f"{measure}_yoy_pct"]
+            if yearly_change is not None:
+                growth_rows.append({
+                    "Year": row["sale_year"], "Series": label, "Growth (%)": float(yearly_change),
+                })
+    yoy = pd.DataFrame(growth_rows)
     with st.expander("Year-on-year median growth"):
         st.caption("Each year is compared with the preceding calendar year, even if it falls outside this filter.")
         if yoy.empty:
@@ -127,7 +223,12 @@ def national(rows, population):
 
 
 def grouped_page(rows, population, level, national_rows):
-    """Show trends, endpoint comparisons and volumes at the exported group grain."""
+    """Compare selected countries, regions or types without changing their data grain.
+
+    Some exports contain only endpoint years for the combined population. Those
+    charts use separate markers. Missing endpoints and low counts remain visible
+    in comparison tables so an unranked result does not disappear silently.
+    """
     available = annual_rows(rows, population)
     if not available:
         st.info("This reporting population has no observations on this page.")
@@ -231,7 +332,12 @@ def grouped_page(rows, population, level, national_rows):
 
 
 def show_mortgage_income(latest, projection, target_year):
-    """Estimate gross household income using a deposit and a loan-to-income multiple."""
+    """Illustrate income = (price minus deposit) / loan-to-income multiple.
+
+    Round required income upwards to whole pounds. A projection is displayed as
+    a separate scenario; the recorded sale remains visible as an observed value.
+    The accompanying text explains what this simplified calculation leaves out.
+    """
     st.subheader("Estimated income to buy this home")
     deposit_control, multiple_control = st.columns(2)
     deposit_percent = deposit_control.number_input(
@@ -258,32 +364,141 @@ def show_mortgage_income(latest, projection, target_year):
     )
 
 
-def home_sales(signature, population):
-    """Show recorded sales for a selected address and context from its postcode."""
-    search = st.sidebar.text_input("Full postcode", placeholder="LS1 1AA", max_chars=12)
-    key = property_sales.full_postcode(search)
-    if not key:
-        st.info("Enter a full postcode to find houses with recorded sales.")
-        return
+def change_home_page(page_key, cursors_key, direction, next_cursor=None):
+    """Remember page-boundary addresses so previous/next navigation stays stable.
 
-    rows = property_sales.sales(key, population)
-    addresses = sorted({(row["house"], row["unit"], row["street"]) for row in rows if row["house"]})
-    if not addresses:
-        st.info("No addresses with recorded sales match this postcode and reporting population.")
-        return
+    A cursor is the last full home identity on a page. It lets the database start
+    after that home instead of counting and skipping all earlier transactions.
+    """
+    current_page = st.session_state[page_key]
+    if direction > 0:
+        saved_cursors = st.session_state[cursors_key][:current_page + 1]
+        st.session_state[cursors_key] = saved_cursors + [next_cursor]
+    st.session_state[page_key] = max(0, current_page + direction)
 
-    address = st.sidebar.selectbox(
-        "House number or name", addresses, index=None, key=f"home_address_{key}_{population}",
-        format_func=lambda value: ", ".join(part for part in (value[1], value[0], value[2]) if part),
+
+def format_address(address):
+    """Include the unit as well as the house so separate flats keep distinct labels."""
+    house, unit, street = address
+    return ", ".join(part for part in (unit, house, street) if part)
+
+
+def format_home(home):
+    """Show the full postcode because a prefix can contain identical street/house names."""
+    postcode_key, house, unit, street = home
+    postcode_label = f"{postcode_key[:-3]} {postcode_key[-3:]}"
+    return ", ".join(part for part in (unit, house, street, postcode_label) if part)
+
+
+def select_home(signature, population):
+    """Return the chosen full postcode, its sale rows and one address identity.
+
+    A full-code search uses the existing small postcode query. A partial search
+    requests only one address page, then loads sales for the chosen full code.
+    Keeping those steps separate prevents a prefix from becoming a mixed
+    postcode series in the home's history, quarter chart or projection.
+    """
+    search = st.sidebar.text_input(
+        "Full or partial postcode", placeholder="LS1 or LS1 1AA", max_chars=12,
+        help="Use a full postcode or a prefix containing a number. LS1 includes LS10–LS19; LS is too broad.",
     )
-    if address is None:
-        st.info("Select a house number or name to view its sales.")
-        return
+    query = property_sales.search_postcode(search)
+    if not query:
+        st.info("Enter a full postcode or a partial postcode containing a number, such as LS1. "
+                "An area alone, such as LS, is too broad.")
+        return None
 
-    postcode_label = f"{key[:-3]} {key[-3:]}"
+    key = property_sales.full_postcode(query)
+    if key:
+        rows = property_sales.sales(key, population)
+        # One home can have several sales. Deduplicate its address, not its history.
+        unique_addresses = set()
+        for row in rows:
+            if row["house"]:
+                unique_addresses.add((row["house"], row["unit"], row["street"]))
+        addresses = sorted(unique_addresses)
+        if not addresses:
+            st.info("No addresses with recorded sales match this postcode and reporting population.")
+            return None
+        address = st.sidebar.selectbox(
+            "House number or name", addresses, index=None, key=f"home_address_{key}_{population}",
+            format_func=format_address,
+        )
+        if address is None:
+            st.info("Select a house number or name to view its sales.")
+            return None
+        return key, rows, address
+
+    # Including the release and population stops an old search page being reused
+    # after the visitor changes cohorts or the underlying release is refreshed.
+    context_key = f"home_prefix_{query}_{population}_{signature}"
+    page_key, cursors_key = f"{context_key}_page", f"{context_key}_cursors"
+    if page_key not in st.session_state:
+        st.session_state[page_key] = 0
+        st.session_state[cursors_key] = [None]
+    page = st.session_state[page_key]
+    page_size = 50
+    results = property_sales.search_homes(
+        query, population, after=st.session_state[cursors_key][page],
+        limit=page_size, exact_district=False,
+    )
+    # The extra result is only a look-ahead signal, not a home to skip on Next.
+    homes = results[:page_size]
+    has_more = len(results) > page_size
+    if not homes:
+        st.info("No homes with recorded sales match this postcode prefix and reporting population.")
+        return None
+
+    st.subheader(f"Homes with postcodes starting {query}")
+    st.caption(f"Page {page + 1} · {len(homes)} homes shown · {POPULATIONS[population]}")
+    display_rows = []
+    identities = []
+    for home in homes:
+        postcode_key = home["postcode"]
+        display_rows.append({
+            "Postcode": f"{postcode_key[:-3]} {postcode_key[-3:]}",
+            "House number or name": home["house"], "Flat or unit": home["unit"], "Street": home["street"],
+        })
+        identities.append((postcode_key, home["house"], home["unit"], home["street"]))
+    st.dataframe(pd.DataFrame(display_rows), hide_index=True, width="stretch", height=320)
+    previous, following = st.columns(2)
+    previous.button(
+        "Previous homes", disabled=page == 0, key=f"{context_key}_previous",
+        on_click=change_home_page, args=(page_key, cursors_key, -1),
+    )
+    following.button(
+        "Next homes", disabled=not has_more, key=f"{context_key}_next",
+        on_click=change_home_page, args=(page_key, cursors_key, 1, identities[-1]),
+    )
+    selected = st.sidebar.selectbox(
+        "Choose home", identities, index=None, key=f"{context_key}_choice_{page}",
+        format_func=format_home,
+    )
+    if selected is None:
+        st.info("Choose a home from this page to view its recorded sales.")
+        return None
+    key, *address = selected
+    return key, property_sales.sales(key, population), tuple(address)
+
+
+def home_sales(signature, population):
+    """Keep one home's sales separate from its full postcode's market context.
+
+    The history table filters to a complete address including the unit. The
+    quarterly chart intentionally describes all recorded sales in that postcode,
+    which provides context without pretending they are repeat sales of this home.
+    """
+    selection = select_home(signature, population)
+    if selection is None:
+        return
+    key, rows, address = selection
+
     history = [row for row in rows if (row["house"], row["unit"], row["street"]) == address]
+    if not history:
+        st.info("No recorded sales are available for the selected home.")
+        return
     latest = history[0]
-    st.subheader(", ".join(part for part in (address[1], address[0], address[2], postcode_label) if part))
+    st.subheader(format_home((key, *address)))
     st.metric("Last recorded sale", pounds(latest["price_gbp"]))
     st.caption(f"Sold {latest['sale_date']:%d %B %Y} · {POPULATIONS[population]} · nominal prices")
 
@@ -315,7 +530,11 @@ def home_sales(signature, population):
     change = latest_quarter["median"] - prior_quarter["median"]
     change_label = "Unavailable"
     if pd.notna(change):
-        sign = "+" if change > 0 else "−" if change < 0 else ""
+        sign = ""
+        if change > 0:
+            sign = "+"
+        elif change < 0:
+            sign = "−"
         change_label = f"{sign}{pounds(abs(change))}"
     metrics(
         (f"Postcode sales · {latest_quarter['period']}", f"{latest_quarter['sales']:,}",
@@ -359,7 +578,12 @@ def home_sales(signature, population):
 
 
 def postcodes(signature, legacy_rows, population):
-    """Explore annual aggregates for one observed area, district or sector."""
+    """Drill down through postcode parents and show observed annual aggregates.
+
+    Area, district and sector totals were calculated at their own grains. A
+    missing year gets a chart gap instead of an invented value; benchmark rows
+    remain labelled separately because they cover fixed comparison periods.
+    """
     st.header("Postcode exploration")
     view = st.sidebar.radio("Postcode view", ("Area, district or sector", "Find a home"))
     if view == "Find a home":
@@ -373,29 +597,59 @@ def postcodes(signature, legacy_rows, population):
         if not matches:
             st.warning("No observed area, district or sector matches that identifier.")
         else:
-            match_labels = {
-                f"{row[row['level']]} ({row['level']})": row for row in matches
-            }
+            match_labels = {}
+            for row in matches:
+                identifier = row[row["level"]]
+                label = f"{identifier} ({row['level']})"
+                match_labels[label] = row
             canonical = " ".join(search.upper().split())
-            labels = sorted(match_labels, key=lambda label: match_labels[label][match_labels[label]["level"]] != canonical)
-            label = (st.sidebar.selectbox("Matching identifiers", labels, key=f"postcode_match_{canonical}")
-                     if len(match_labels) > 1 else next(iter(match_labels)))
+
+            def match_priority(label):
+                """Prefer the visitor's exact spelling when compact identifiers are ambiguous."""
+                candidate = match_labels[label]
+                return candidate[candidate["level"]] != canonical
+
+            labels = sorted(match_labels, key=match_priority)
+            if len(match_labels) > 1:
+                label = st.sidebar.selectbox("Matching identifiers", labels, key=f"postcode_match_{canonical}")
+            else:
+                label = next(iter(match_labels))
             match = match_labels[label]
     areas = [row["area"] for row in postcode.options(signature, "area")]
-    default_area = match.get("area", next((value for value in areas if value), ""))
+    first_named_area = ""
+    for available_area in areas:
+        if available_area:
+            first_named_area = available_area
+            break
+    default_area = match.get("area", first_named_area)
     area = st.sidebar.selectbox("Postcode area", areas, index=areas.index(default_area),
                                 format_func=lambda value: value or "Unknown postcode", key=f"area_{default_area}")
-    districts = ["", *(row["district"] for row in postcode.options(signature, "district", area))] if area else [""]
-    default_district = match.get("district", "") if match.get("area") == area else ""
+
+    # Reset child choices when their parent changes. The blank option requests
+    # the parent's own aggregate rather than averaging the child medians.
+    districts = [""]
+    if area:
+        districts.extend(row["district"] for row in postcode.options(signature, "district", area))
+    default_district = ""
+    if match.get("area") == area:
+        default_district = match.get("district", "")
     district = st.sidebar.selectbox("Postcode district", districts, index=districts.index(default_district),
                                     format_func=lambda value: value or "All districts • area total",
                                     disabled=not area, key=f"district_{area}_{default_district}")
-    sectors = ["", *(row["sector"] for row in postcode.options(signature, "sector", area, district))] if district else [""]
-    default_sector = match.get("sector", "") if match.get("district") == district else ""
+    sectors = [""]
+    if district:
+        sectors.extend(row["sector"] for row in postcode.options(signature, "sector", area, district))
+    default_sector = ""
+    if match.get("district") == district:
+        default_sector = match.get("sector", "")
     sector = st.sidebar.selectbox("Postcode sector", sectors, index=sectors.index(default_sector),
                                   format_func=lambda value: value or "All sectors • district total",
                                   disabled=not district, key=f"sector_{district}_{default_sector}")
-    level = "sector" if sector else "district" if district else "area"
+    level = "area"
+    if sector:
+        level = "sector"
+    elif district:
+        level = "district"
     key = sector or district or area
     years = [{"sale_year": year} for year in range(postcode.FIRST_YEAR, postcode.LAST_YEAR + 1)]
     start, end = period(years, "postcode_period", st.sidebar)
@@ -412,20 +666,22 @@ def postcodes(signature, legacy_rows, population):
     endpoints = {row["sale_year"]: row for row in rows}
     first, last = endpoints.get(start, {}), endpoints.get(end, {})
     counts = (first.get("transaction_count"), last.get("transaction_count"))
-    med = f"median_{basis}_gbp"
-    change = growth(last.get(med), first.get(med)) if start != end else None
+    median_column = f"median_{basis}_gbp"
+    change = growth(last.get(median_column), first.get(median_column)) if start != end else None
     metrics(
         ("Sales in period", f"{sum(row['transaction_count'] for row in rows):,}", "Observed sales in selected years."),
-        (f"{end} median", pounds(last.get(med)), "Observed median for the selected price basis."),
+        (f"{end} median", pounds(last.get(median_column)), "Observed median for the selected price basis."),
         ("Median change", percentage(change), "Comparison of the selected start and end years."),
     )
-    thin = [str(row["sale_year"]) for row in rows if row["transaction_count"] < LOW_VOLUME]
-    if thin:
-        st.warning(f"Fewer than {LOW_VOLUME} sales in {', '.join(thin)}. Small samples can move the median sharply.")
+    low_volume_years = [str(row["sale_year"]) for row in rows if row["transaction_count"] < LOW_VOLUME]
+    if low_volume_years:
+        st.warning(f"Fewer than {LOW_VOLUME} sales in {', '.join(low_volume_years)}. Small samples can move the median sharply.")
     if start != end and (not key or any(count is None or count < LOW_VOLUME for count in counts)):
         st.caption(f"This comparison is unranked. Ranking requires a known postcode and {LOW_VOLUME} sales at both endpoints.")
     points = price_points(rows, (basis,))
     if missing:
+        # NaN-valued placeholder rows make Plotly break the line at missing years.
+        # They are display gaps, not fabricated observations in the export.
         gaps = pd.DataFrame({"Year": missing, "Series": PRICE_LABELS[basis]})
         points = pd.concat([points, gaps], ignore_index=True).sort_values("Year")
     prices, sales = st.columns([3, 2])
@@ -447,16 +703,25 @@ def postcodes(signature, legacy_rows, population):
             if summary["row_kind"] == "summary" and summary["reporting_level"] == level:
                 st.write(f"{summary['start_year']}–2025, Category A: {summary['declining_keys']:,} of "
                          f"{summary['eligible_keys']:,} eligible groups recorded a real median decline.")
-                detail = next((row for row in legacy_rows if row["row_kind"] == "group"
-                               and row["reporting_level"] == level and row["start_year"] == summary["start_year"]
-                               and row["group_key"] == (key or None)), None)
+                detail = None
+                for benchmark in legacy_rows:
+                    if (benchmark["row_kind"] == "group" and benchmark["reporting_level"] == level
+                            and benchmark["start_year"] == summary["start_year"]
+                            and benchmark["group_key"] == (key or None)):
+                        detail = benchmark
+                        break
                 if detail:
                     export_table(pd.DataFrame([{**detail, "population": "A", "end_year": 2025}]),
                                  f"postcode-benchmark-{summary['start_year']}")
 
 
 def methodology(live, evidence, release):
-    """Explain audited coverage, release selection and how to interpret medians."""
+    """Expose the evidence and limitations behind the numbers on the other pages.
+
+    Coverage counts use the full audited population, while source metadata and
+    file timestamps explain which release is being shown. This helps a visitor
+    distinguish data quality, statistical interpretation and refresh timing.
+    """
     st.header("Data quality and methodology")
     _, sales, matched_cpih, _, reference, category_b, missing, unmatched, unresolved = (
         evidence["audit"]["coverage"]["rows"][0]
@@ -478,30 +743,37 @@ def methodology(live, evidence, release):
              "provisional starting view for standard transactions. The source counts include "
              f"**{evidence['profile']['payloads']['cross_file_distinct_keys']:,}** groups with identical "
              "non-ID fields across files. These were retained because the matching fields alone do not establish duplication.")
-    ref = live["reference"]
+    # Release metadata follows the geography and CPIH columns in read_live().
+    reference_metadata = live["reference"]
     st.markdown("**Interpretation:** The medians describe properties that sold. Changes in the mix of sales "
                 "can move a median even when like-for-like prices stay steady.")
     with st.expander("Inflation, geography and sample size", expanded=True):
         st.write(f"Real prices use sale price × **{reference}** ÷ the ONS L522 CPIH index for its sale month. "
                  "The median is calculated after adjustment. Nominal prices are the amounts paid.")
-        st.write(f"ONS Postcode Directory release **{ref[2]}** · ONS L522 release **{ref[5]}**.")
+        st.write(f"ONS Postcode Directory release **{reference_metadata[2]}** · ONS L522 release **{reference_metadata[5]}**.")
         st.caption("Contains HM Land Registry data © Crown copyright and database right 2021. "
                    "This data is licensed under the Open Government Licence v3.0.")
-        st.write(f"Ranking requires **{LOW_VOLUME} sales at each endpoint**. Counts remain visible for small groups.")
+        st.write(f"Regional, country and property-type change rankings require **{LOW_VOLUME} sales at each endpoint**. "
+                 "The Top 10 address rankings use their own recorded-sale rules.")
     with st.expander("Release verification and timestamps"):
         st.write(f"The analytical release was registered **{release['published_at']}**. "
                  "The application verifies the selected snapshots and national cache when you change a filter.")
-        st.dataframe(pd.DataFrame([
-            {"Analytical output": name, "File timestamp (UTC)": date}
-            for name, date in release["computed_at"].items() if name in
-            ("national", "region", "country_type", "postcode", "quality", "audit")
-        ]), hide_index=True, width="stretch")
+        displayed_reports = ("national", "region", "country_type", "postcode", "quality", "audit")
+        timestamps = []
+        for name, modified_at in release["computed_at"].items():
+            if name in displayed_reports:
+                timestamps.append({"Analytical output": name, "File timestamp (UTC)": modified_at})
+        st.dataframe(pd.DataFrame(timestamps), hide_index=True, width="stretch")
     with st.expander("Annual quality figures and download"):
         export_table(pd.DataFrame(evidence["quality"]["rows"]), "quality-by-year-category")
 
 
 def main():
-    """Render the selected page using the verified analytical release."""
+    """Verify data once per rerun, then dispatch to the selected page.
+
+    Stop before drawing results when verification fails. User-facing errors are
+    safe messages from the data layer, rather than raw connection exceptions.
+    """
     st.set_page_config(page_title=TITLE, layout="wide", initial_sidebar_state="expanded")
     st.markdown(LAYOUT, unsafe_allow_html=True)
     st.title(TITLE)
@@ -509,7 +781,9 @@ def main():
     page = st.sidebar.radio("Analysis page", PAGES, label_visibility="collapsed",
                             format_func=lambda value: "Data quality & methods" if value == PAGES[-1] else value)
     population = "A"
-    if page in PAGES[:4]:
+    # Map calculations use their documented Category A scope; methodology shows
+    # the full audit. Annual charts and full-history rankings can switch cohorts.
+    if page in PAGES[:4] or page == "Top 10 rankings":
         st.sidebar.divider()
         st.sidebar.subheader("Filters")
         population = st.sidebar.radio("Reporting population", list(POPULATIONS), format_func=POPULATIONS.get)
@@ -522,13 +796,14 @@ def main():
         return
     national_rows = live["national"]
     if page == PAGES[0]:
-        national(national_rows, population)
+        national(national_rows, population, evidence)
     elif page == PAGES[1]:
         st.header(page)
         level = st.sidebar.radio("Geography", ("region", "country"), format_func=str.title, horizontal=True)
-        rows = evidence["region"]["rows"] if level == "region" else [
-            row for row in evidence["country_type"]["rows"] if row["reporting_level"] == "country"
-        ]
+        if level == "region":
+            rows = evidence["region"]["rows"]
+        else:
+            rows = [row for row in evidence["country_type"]["rows"] if row["reporting_level"] == "country"]
         grouped_page(rows, population, level, national_rows)
     elif page == PAGES[2]:
         st.header(page)
@@ -541,6 +816,8 @@ def main():
             st.error(str(error))
     elif page == "Housing market map":
         market_map.show(evidence["region"]["rows"], live_signature(live))
+    elif page == "Top 10 rankings":
+        rankings_view.show_rankings(live_signature(live), population)
     else:
         methodology(live, evidence, release)
 
