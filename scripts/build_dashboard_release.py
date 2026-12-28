@@ -44,8 +44,10 @@ STAGES = (
     ("publish", ["-m", "src.dashboard_data", "--publish-existing"]),
     ("postcode-cache", ["-m", "src.postcode_analysis", "--refresh"]),
     ("property-sales", ["-m", "src.property_sales"]),
+    ("buyer-tools", ["-m", "src.buyer_tools"]),
     ("market-map", ["-m", "src.market_map"]),
     ("top-rankings", ["-m", "src.property_rankings", "--refresh"]),
+    ("housing-context", ["-m", "src.housing_context", "--refresh"]),
     ("check", ["-m", "src.dashboard_data", "--check"]),
 )
 NAMES = [name for name, _ in STAGES]

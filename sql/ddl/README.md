@@ -1,5 +1,7 @@
 # Data Definition Language (DDL)
 
+`buyer_tools.sql` is an optional application API installed by `python -m src.buyer_tools` after the full release is registered. It adds bounded budget distributions, latest eligible comparable sales and selected-home reference details. It creates no new base facts or indexes; the installer pins a release marker and grants only the required functions to the dashboard reader. Exact postcode lengths keep district `LS1` separate from `LS10`–`LS19`.
+
 Apply these scripts in order to a new, empty PostgreSQL development database on PostgreSQL 15 or later. Run the complete set as a single transaction.
 
 | Order | Script | Purpose |

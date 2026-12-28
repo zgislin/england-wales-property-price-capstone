@@ -25,6 +25,10 @@ The build runner profiles the selected raw files, ingests and reconciles the his
 
 On an already prepared database, build or refresh only the full-history top-ten rankings with `.venv/bin/python -m src.property_rankings --refresh`. The page reads a compact cache tied to the validated release; it does not scan raw sales when a visitor opens it.
 
+For the budget explorer and comparable sales, run `.venv/bin/python -m src.buyer_tools`. Prepare official affordability, rent and house-price index evidence with `.venv/bin/python -m src.housing_context --refresh`. The build runner includes both stages. Optional EPC measurements need an authorised local CSV; [source and import instructions](housing_context.md) explain the dates and matching rules.
+
+The buying-tools update passed **210 tests with live checks enabled**. Budget, comparable-sale, price-change and official-context pages use the existing registered sales release. Their new data and query functions were prepared locally, and the budget and context layouts were checked in the browser. No EPC CSV was available, so measured floor areas and energy ratings require the documented optional import.
+
 Acquisition records each file's source URL, download time, size and SHA-256 in `data/raw/manifest.json`. The historical selection pins those downloaded bytes. Current publisher files can differ from the earlier team's snapshots, so measured counts and prices may differ from the previous audit. Validation compares this build against its own independently measured source profile.
 
 Read `.local/build_status.json` for the current stage, completed stages, failure status and the current log path. Per-stage logs are under `.local/build_logs/`. The runner stops at the first failed stage and does not automatically skip stages from an earlier run. After reviewing the failure and confirming the preceding stages succeeded, resume explicitly; for example, if profiling completed:

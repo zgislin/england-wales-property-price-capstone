@@ -25,10 +25,12 @@ from src import postcode_analysis as postcode
 from src import property_sales
 from src import market_map
 from src import rankings_view
+from src import buyer_tools_view, home_insights_view, housing_context_view
 
 TITLE = "England & Wales Property Market Intelligence"
 PAGES = ("National overview", "Regions and countries", "Property types",
-         "Postcode exploration", "Housing market map", "Top 10 rankings", "Data quality and methodology")
+         "Postcode exploration", "Budget explorer", "Local housing context",
+         "Housing market map", "Top 10 rankings", "Data quality and methodology")
 LOG = logging.getLogger(__name__)
 LAYOUT = """
 <style>
@@ -575,6 +577,11 @@ def home_sales(signature, population):
                           for row in history]),
             hide_index=True, width="stretch",
         )
+    details = home_insights_view.show_home_insights(signature, population, key, address)
+    buyer_tools_view.show_comparables(signature, population, key, address)
+    home_insights_view.show_repayments(latest["price_gbp"])
+    if details is not None:
+        housing_context_view.show_home_context(signature, details.get("local_authority_code"))
 
 
 def postcodes(signature, legacy_rows, population):
@@ -783,7 +790,7 @@ def main():
     population = "A"
     # Map calculations use their documented Category A scope; methodology shows
     # the full audit. Annual charts and full-history rankings can switch cohorts.
-    if page in PAGES[:4] or page == "Top 10 rankings":
+    if page in PAGES[:4] or page in {"Top 10 rankings", "Budget explorer"}:
         st.sidebar.divider()
         st.sidebar.subheader("Filters")
         population = st.sidebar.radio("Reporting population", list(POPULATIONS), format_func=POPULATIONS.get)
@@ -816,6 +823,10 @@ def main():
             st.error(str(error))
     elif page == "Housing market map":
         market_map.show(evidence["region"]["rows"], live_signature(live))
+    elif page == "Budget explorer":
+        buyer_tools_view.show_budget(live_signature(live), population)
+    elif page == "Local housing context":
+        housing_context_view.show_context(live_signature(live), evidence["country_type"]["rows"])
     elif page == "Top 10 rankings":
         rankings_view.show_rankings(live_signature(live), population)
     else:

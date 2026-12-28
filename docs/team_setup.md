@@ -35,6 +35,8 @@ These commands follow the standard virtual environment layout. End-to-end tests 
 
 For **Find a home**, run `python -m src.property_sales` once per database using the project administrator configuration. This installs a full-postcode lookup callable by the dashboard reader.
 
+For **Budget explorer**, recent comparable sales and the richer selected-home history, run `python -m src.buyer_tools` after registering the release. For **Local housing context**, restore the matching `business_analysis/housing_context.json`, or run `python -m src.housing_context --refresh` to acquire and prepare the named official sources. Optional EPC measurements need an authorised CSV import. See the [buying tools and source guide](housing_context.md).
+
 For full-postcode rankings and quarterly regional sales counts on the **Housing market map**, run `python -m src.market_map` once per database using the same administrator configuration.
 
 For **Top 10 rankings**, copy the matching `data/historical/business_analysis/property_rankings.json` from the release owner, or run `python -m src.property_rankings --refresh` after registering the complete release. Refresh uses the project administrator configuration and scans the approved residential sales as a maintenance job. The page reads only the compact JSON file and checks its separate release signature. `src.dashboard_data --check` and `--publish-existing` do not build or validate this additional cache; a missing or stale file produces setup guidance on the rankings page.
@@ -59,7 +61,9 @@ python -m src.analysis country_type_growth
 python -m src.business_validation
 python -m src.dashboard_data --publish-existing
 python -m src.postcode_analysis --refresh
+python -m src.buyer_tools
 python -m src.property_rankings --refresh
+python -m src.housing_context --refresh
 python -m streamlit run dashboard.py --server.address 127.0.0.1
 ```
 

@@ -6,6 +6,8 @@ The project takes you through a complete data-engineering workflow: obtain the s
 
 The dashboard includes national price trends, regional and property-type comparisons, postcode analysis, a housing-market map and individual sale histories. **Find a home** accepts full postcodes or prefixes: `LS1` also finds postcodes beginning `LS10` through `LS19`. **Top 10 rankings** compares the most-traded homes, busiest full postcodes, largest positive recorded price increases in pounds and most-expensive homes. Estimates and the mortgage income calculator are illustrative; the source data records completed sales.
 
+**Budget explorer** shows exact local price ranges and the share of recorded sales within a budget, with new-build and tenure comparisons. Selected homes now include recent comparable sales, annualised nominal and real price changes, and editable monthly mortgage scenarios. **Local housing context** adds official ONS affordability and rents, plus the UK House Price Index. EPC import support can add floor area, energy ratings and price per square metre when an authorised CSV is available.
+
 ## Skills you will learn
 
 | Skill | What you will practise | Start here |
@@ -23,6 +25,7 @@ The dashboard includes national price trends, regional and property-type compari
 | Database security | Keep credentials outside Git, bind query parameters, separate administrator and dashboard logins and give the dashboard only the reads it needs. | [Connections](src/database.py), [reader permissions](sql/dcl/dashboard_reader.sql), [security guide](docs/security_review.md) |
 | Testing and independent validation | Use pytest fixtures, parameterized tests, mocks, small synthetic datasets, rolled-back database probes and live dashboard checks. Compare SQL results with separately measured source evidence. | [Tests](tests/), [historical audit](src/history_audit.py), [business validation](src/business_validation.py) |
 | Delivering a data product | Turn validated aggregates into readable charts, explain filters and missing coverage, distinguish an observed sale from a projection and provide downloadable results. | [Dashboard](dashboard.py), [chart helpers](src/dashboard_charts.py), [user guide](docs/dashboard_user_guide.md) |
+| Combining independent datasets | Match official area codes and dates, preserve suppressed values, distinguish employee earnings from household income, and audit conservative address matches. | [Housing context](src/housing_context.py), [EPC import](src/epc_data.py), [source guide](docs/housing_context.md) |
 | Git and technical communication | Review changes, commit code and documentation together, keep generated data out of the repository and document how another person can reproduce the work. | [.gitignore](.gitignore), [team setup](docs/team_setup.md) |
 
 ## How the data moves
@@ -67,6 +70,15 @@ For this Mac's PostgreSQL setup, data transfer and launcher scripts, follow [the
 Open the [local dashboard](http://127.0.0.1:8501). The [dashboard guide](docs/dashboard_user_guide.md) explains the available views and how the estimates are calculated.
 
 On the prepared Mac setup, `./scripts/start_dashboard.sh` starts the local database when needed, checks the release and launches the app. `./scripts/stop_postgres.sh` stops this project's database when you have finished.
+
+For an existing complete release, prepare the new buying tools and official context with:
+
+```sh
+.venv/bin/python -m src.buyer_tools
+.venv/bin/python -m src.housing_context --refresh
+```
+
+The first command installs bounded read-only query functions. The second downloads the named official releases and prepares a small local cache. To add EPC measurements, obtain an authorised domestic EPC CSV and run `.venv/bin/python -m src.epc_data --import-csv /path/to/certificates.csv`. The [housing-context guide](docs/housing_context.md) explains sources, dates and missing-data behaviour.
 
 ## Check your work
 

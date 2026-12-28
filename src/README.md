@@ -15,7 +15,10 @@ Each module has one part of the data pipeline to look after. Read its opening do
 | Build the analysis | `analytics.py`, `analytics_audit.py`, `analysis.py`, `business_validation.py` | How are counts, medians, inflation adjustments and growth checked at their proper grain? |
 | Register a release | `dashboard_data.py` | How can the app refuse reports that no longer match the approved database and files? |
 | Serve focused queries | `postcode_analysis.py`, `property_sales.py`, `property_rankings.py`, `market_map.py` | Which work should be precomputed, and which indexed queries can run on demand? |
-| Display the results | `dashboard_charts.py`, `rankings_view.py`, then the root `dashboard.py` | How do filters, missing observations and exact calculations become honest charts and labels? |
+| Explore local buying evidence | `buyer_tools.py`, `../sql/ddl/buyer_tools.sql`, `buyer_tools_view.py` | How do exact postcode boundaries, bound parameters, transaction-level quartiles and complete home identities support budget and comparable-sales queries? |
+| Add external context | `housing_context.py`, `epc_data.py` | How do official-file fingerprints, geography codes, dated observations and conservative address matches keep enrichment reproducible? |
+| Explain historical changes and repayments | `home_insights.py`, `home_insights_view.py` | Why is compound annual growth different from total growth divided by years, and how does a level repayment calculation handle zero interest? |
+| Display the results | `dashboard_charts.py`, `rankings_view.py`, `housing_context_view.py`, then the root `dashboard.py` | How do filters, missing observations and exact calculations become honest charts and labels? |
 
 The actual table definitions and queries are in [`../sql/`](../sql/). The build sequence is in [`../scripts/build_dashboard_release.py`](../scripts/build_dashboard_release.py). Read the matching file under [`../tests/`](../tests/) alongside each module to see its expected behavior on a small example.
 
@@ -29,6 +32,9 @@ The actual table definitions and queries are in [`../sql/`](../sql/). The build 
 - **The dashboard reads a release.** Compact JSON exports and materialized views make interactive requests small. Checksums and database identities help detect stale or mixed outputs.
 - **A home is a recorded address identity.** `property_rankings.py` groups a full postcode, house, unit and street; changing that address can split a home's history. Its maintenance SQL produces small top-ten candidates, and `rankings_view.py` formats the verified cache without scanning sales on each click.
 - **Queries have narrow permissions.** Administrator commands prepare data. The dashboard uses a separate reader account and bound values, including for postcode searches.
+- **A postcode prefix and an exact district answer different questions.** Find a home can match all keys beginning `LS1`; a budget district comparison explicitly excludes `LS10`–`LS19`. The scope level stays visible with each submitted result.
+- **Evidence and assumptions need separate labels.** `home_insights.py` calculates observed price changes independently of the editable mortgage scenario. The 5% starting mortgage rate is an assumption; ONS earnings and rent figures retain their published meanings and dates.
+- **An enrichment match can be absent.** `epc_data.py` indexes an authorised local CSV in SQLite, preserving source provenance and filtering certificate dates against the sale. Exact address matching can miss a differently written address. The app leaves size and energy values unavailable until matching evidence exists; the project currently has no supplied EPC CSV.
 
 `main.py`, `menu.py` and `inflation.py` are currently empty legacy files. They are not pipeline entry points. Inflation cleaning is implemented in `clean.py`; use the named module commands in the setup guides.
 

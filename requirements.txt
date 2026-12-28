@@ -13,3 +13,6 @@ python-dotenv>=1,<2
 streamlit>=1.40,<2
 plotly>=5.24,<7
 pandas>=2.2,<3
+
+# Read the official ONS Excel releases before preparing compact local context.
+openpyxl>=3.1,<4

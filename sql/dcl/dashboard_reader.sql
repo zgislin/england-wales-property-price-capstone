@@ -57,5 +57,19 @@ BEGIN
        AND to_regclass('analytics.postcode_annual_release') IS NOT NULL THEN
         GRANT SELECT ON analytics.mv_postcode_annual, analytics.postcode_annual_release TO dashboard_reader;
     END IF;
+    IF to_regprocedure('analytics.buyer_budget_summary(text,text,text,integer,integer,text,bigint)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION analytics.buyer_budget_summary(text, text, text, integer, integer, text, bigint)
+            TO dashboard_reader;
+    END IF;
+    IF to_regprocedure('analytics.buyer_recent_comparables(text,text,text,text,text,integer,integer,integer)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION analytics.buyer_recent_comparables(text, text, text, text, text, integer, integer, integer)
+            TO dashboard_reader;
+    END IF;
+    IF to_regprocedure('analytics.buyer_home_details(text,text,text,text,text)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION analytics.buyer_home_details(text, text, text, text, text) TO dashboard_reader;
+    END IF;
+    IF to_regclass('analytics.buyer_tools_release') IS NOT NULL THEN
+        GRANT SELECT ON analytics.buyer_tools_release TO dashboard_reader;
+    END IF;
 END
 $$;

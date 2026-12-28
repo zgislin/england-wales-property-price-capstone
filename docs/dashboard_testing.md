@@ -1,5 +1,9 @@
 # Dashboard testing and validation
 
+The buying-tools release passed **210 tests with live PostgreSQL and dashboard checks enabled**. Coverage includes exact budget boundaries and quartiles, district/sector ambiguity, comparable flat identities, missing and conflicting sales, official source parsing and dates, EPC temporal matching and atomic imports, and repayment calculations including zero interest. The integrated live journey opens Budget explorer, Local housing context and a selected home's comparable-sales results. The budget and context pages were also checked in the browser.
+
+Prepare the new reader functions with `python -m src.buyer_tools` and the official context cache with `python -m src.housing_context --refresh` before enabling the full live suite. EPC tests use synthetic local certificates; no real EPC CSV was available during setup. See [source definitions and import instructions](housing_context.md).
+
 From the repository root, run the standard suite with `python -m pytest -q`. To include the live PostgreSQL checks and print app timings, run the following in PowerShell from an activated project environment. The unique temporary directory also avoids existing Windows pytest cache permission issues.
 
 ```powershell
