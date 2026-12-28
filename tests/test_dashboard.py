@@ -414,6 +414,16 @@ def test_rankings_view_preserves_recorded_values_and_population(rankings_fixture
         "Most-traded homes", "Busiest full postcodes", "Largest positive price increases", "Most-expensive homes",
     ]
     assert len(app.dataframe) == 4
+    charts = [json.loads(element.proto.spec) for element in app.get("plotly_chart")]
+    assert len(charts) == 4
+    assert [chart["data"][0]["x"] for chart in charts] == [
+        [12, 11], [50, 49], [150000, 100000], [9000000, 8000000],
+    ]
+    assert all(chart["layout"]["yaxis"]["autorange"] == "reversed" for chart in charts)
+    assert "FLAT 1" in charts[0]["data"][0]["customdata"][0]
+    assert "1995-01-02" in charts[2]["data"][0]["customdata"][0]
+    assert [tab.label for tab in app.tabs] == ["Home sales", "Postcodes", "Price increases", "Highest prices"]
+    assert any(metric.value == "£150.00k" for metric in app.metric)
     traded, busy, increases, expensive = [element.value for element in app.dataframe]
     assert traded["Home"].tolist() == ["FLAT 1, 22, HIGH STREET, LS1 1AA", "FLAT 2, 22, HIGH STREET, LS1 1AA"]
     assert traded["Recorded sales"].tolist() == [12, 11]
@@ -430,6 +440,8 @@ def test_rankings_view_preserves_recorded_values_and_population(rankings_fixture
     app.sidebar.radio[0].set_value("ALL").run()
     assert not app.exception and not app.error
     assert calls == ["A", "ALL"]
+    charts = [json.loads(element.proto.spec) for element in app.get("plotly_chart")]
+    assert [chart["data"][0]["x"] for chart in charts] == [[19], [75], [400000], [12000000]]
     assert len(app.dataframe) == 4 and all(len(element.value) == 1 for element in app.dataframe)
     assert app.dataframe[0].value["Home"].tolist() == ["8, CASTLE STREET, CF10 1AA"]
     assert app.dataframe[0].value["Recorded sales"].tolist() == [19]
