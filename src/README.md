@@ -24,6 +24,8 @@ The actual table definitions and queries are in [`../sql/`](../sql/). The build 
 
 ## Conventions used in this project
 
+For the clickable home-search journey, follow `dashboard.select_home()` into `home_search_view.py`. Address callbacks keep the full postcode and flat/unit identity. `property_sales.latest_postcode_median()` computes an exact median for the latest observed year and carries that year's count and date into the selected-home cards; missing recent sales never become a fabricated current price.
+
 - **A row has a grain.** A fact is one source transaction; an annual summary is one year and reporting group. Keep that grain in mind before adding counts or comparing prices.
 - **Raw data is evidence.** Source files stay unchanged. A manifest records their fingerprints, and the loaders check that those bytes still match the selected release.
 - **A transaction is a unit of work.** PostgreSQL commits a complete load or year together. An error rolls that work back rather than leaving a partial year to repair manually.

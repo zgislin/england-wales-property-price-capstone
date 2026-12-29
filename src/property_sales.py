@@ -6,6 +6,7 @@ for every time it sold.
 """
 
 import re
+from decimal import Decimal
 from math import exp, expm1, log
 from statistics import linear_regression
 
@@ -15,6 +16,26 @@ from psycopg.rows import dict_row
 from .database import ConfigurationError, ROOT, connect, connect_dashboard, verify_target
 from .dashboard_data import DashboardDataError, LOW_VOLUME
 from . import postcode_analysis
+
+
+def latest_postcode_median(rows):
+    """Calculate the latest observed calendar-year median from one full postcode.
+
+    A postcode may have no sales in the final release year. Keep the actual
+    observation year and count rather than relabelling older evidence as current.
+    Use the same recorded sales and population as the home's postcode chart.
+    """
+    eligible = [row for row in rows if row["price_gbp"] > 0
+                and row["sale_date"].year <= postcode_analysis.LAST_YEAR]
+    if not eligible:
+        return None
+    year = max(row["sale_date"].year for row in eligible)
+    selected = [row for row in eligible if row["sale_date"].year == year]
+    prices = sorted(Decimal(str(row["price_gbp"])) for row in selected)
+    middle = len(prices) // 2
+    median = prices[middle] if len(prices) % 2 else (prices[middle - 1] + prices[middle]) / 2
+    return {"year": year, "median_gbp": median, "sale_count": len(prices),
+            "latest_sale_date": max(row["sale_date"] for row in selected)}
 
 
 def full_postcode(value):

@@ -1,5 +1,7 @@
 # Dashboard testing and validation
 
+The clickable-home update passed **214 tests with live checks enabled**. The prefix-search journey now clicks an address directly and compares its displayed postcode median/count with the exact selected-postcode sales. Small fixtures check separate flats, exact even-sized medians and older observation years. The main address buttons and dated median cards were also checked in the browser.
+
 The buying-tools release passed **210 tests with live PostgreSQL and dashboard checks enabled**. Coverage includes exact budget boundaries and quartiles, district/sector ambiguity, comparable flat identities, missing and conflicting sales, official source parsing and dates, EPC temporal matching and atomic imports, and repayment calculations including zero interest. The integrated live journey opens Budget explorer, Local housing context and a selected home's comparable-sales results. The budget and context pages were also checked in the browser.
 
 Prepare the new reader functions with `python -m src.buyer_tools` and the official context cache with `python -m src.housing_context --refresh` before enabling the full live suite. EPC tests use synthetic local certificates; no real EPC CSV was available during setup. See [source definitions and import instructions](housing_context.md).

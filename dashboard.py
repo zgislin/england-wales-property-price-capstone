@@ -26,6 +26,7 @@ from src import property_sales
 from src import market_map
 from src import rankings_view
 from src import buyer_tools_view, home_insights_view, housing_context_view
+from src import home_search_view
 
 TITLE = "England & Wales Property Market Intelligence"
 PAGES = ("National overview", "Regions and countries", "Property types",
@@ -422,12 +423,18 @@ def select_home(signature, population):
         if not addresses:
             st.info("No addresses with recorded sales match this postcode and reporting population.")
             return None
+        selector_key = f"home_address_{key}_{population}"
+        home_search_view.home_list(
+            [{"postcode": key, "house": house, "unit": unit, "street": street}
+             for house, unit, street in addresses],
+            f"home_rows_{key}_{population}_{signature}", selector_key, include_postcode=False,
+        )
         address = st.sidebar.selectbox(
-            "House number or name", addresses, index=None, key=f"home_address_{key}_{population}",
+            "House number or name", addresses, index=None, key=selector_key,
             format_func=format_address,
         )
         if address is None:
-            st.info("Select a house number or name to view its sales.")
+            st.info("Click a home in the list to explore its prices, or select it in the sidebar.")
             return None
         return key, rows, address
 
@@ -453,16 +460,11 @@ def select_home(signature, population):
 
     st.subheader(f"Homes with postcodes starting {query}")
     st.caption(f"Page {page + 1} · {len(homes)} homes shown · {POPULATIONS[population]}")
-    display_rows = []
     identities = []
     for home in homes:
         postcode_key = home["postcode"]
-        display_rows.append({
-            "Postcode": f"{postcode_key[:-3]} {postcode_key[-3:]}",
-            "House number or name": home["house"], "Flat or unit": home["unit"], "Street": home["street"],
-        })
         identities.append((postcode_key, home["house"], home["unit"], home["street"]))
-    st.dataframe(pd.DataFrame(display_rows), hide_index=True, width="stretch", height=320)
+    home_search_view.home_list(homes, f"{context_key}_rows_{page}", f"{context_key}_choice_{page}")
     previous, following = st.columns(2)
     previous.button(
         "Previous homes", disabled=page == 0, key=f"{context_key}_previous",
@@ -500,9 +502,7 @@ def home_sales(signature, population):
         st.info("No recorded sales are available for the selected home.")
         return
     latest = history[0]
-    st.subheader(format_home((key, *address)))
-    st.metric("Last recorded sale", pounds(latest["price_gbp"]))
-    st.caption(f"Sold {latest['sale_date']:%d %B %Y} · {POPULATIONS[population]} · nominal prices")
+    home_search_view.home_summary(key, address, history, rows, population)
 
     # Anchor the five quarters to the fixed end of the approved complete-year release.
     quarters = pd.period_range(end=f"{postcode.LAST_YEAR}Q4", periods=5, freq="Q")

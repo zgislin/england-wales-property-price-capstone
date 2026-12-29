@@ -691,7 +691,9 @@ def test_live_partial_home_search_pagination_and_selected_postcode(monkeypatch):
     assert identities() == first_page
 
     selected = first_page[0]
-    widget(app.sidebar.selectbox, "Choose home").set_value(selected)
+    button_label = ", ".join(part for part in (selected[2], selected[1], selected[3]) if part)
+    button_label += f" · {selected[0][:-3]} {selected[0][-3:]}"
+    widget(app.button, button_label).click()
     run()
     assert sale_calls and all(key == selected[0] for key, _, _ in sale_calls)
     assert projection_keys == [selected[0]]
@@ -699,6 +701,9 @@ def test_live_partial_home_search_pagination_and_selected_postcode(monkeypatch):
     history = [row for row in rows if (row["house"], row["unit"], row["street"]) == selected[1:]]
     assert history
     assert widget(app.metric, "Last recorded sale").value == pounds(history[0]["price_gbp"])
+    median = property_sales.latest_postcode_median(rows)
+    assert widget(app.metric, "Latest postcode median").value == pounds(median["median_gbp"])
+    assert widget(app.metric, "Supporting sales").value == f"{median['sale_count']:,}"
     latest_quarter_sales = sum(row["sale_date"].year == postcode.LAST_YEAR and row["sale_date"].month >= 10
                                for row in rows)
     assert widget(app.metric, f"Postcode sales · Q4 {postcode.LAST_YEAR}").value == f"{latest_quarter_sales:,}"
