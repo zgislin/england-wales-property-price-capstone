@@ -30,6 +30,8 @@ The dashboard includes national price trends, regional and property-type compari
 
 ## How the data moves
 
+For a feature-by-feature map of the code, design decisions and exact files to open, see the [project feature map](docs/feature_map.md). It is intended as the quickest navigation page for learners and GitHub reviewers.
+
 ```mermaid
 flowchart LR
     A[Official CSV and ZIP files] --> B[Validate and profile]
